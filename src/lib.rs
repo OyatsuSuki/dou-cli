@@ -7,6 +7,7 @@ pub mod model;
 pub mod paths;
 pub mod plan;
 pub mod session;
+pub mod stats;
 pub mod store;
 pub mod table;
 pub mod tagging;

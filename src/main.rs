@@ -9,6 +9,7 @@ use dou_cli::model::{EditState, Patch, Record, Status, WorkKind, parse_read_date
 use dou_cli::paths::Paths;
 use dou_cli::plan::{self, Plan, Prefill, UNSURE};
 use dou_cli::session::Session;
+use dou_cli::stats::{self, Dimension};
 use dou_cli::store::{Filter, Store};
 use dou_cli::tagging::{self, Details, Group, Tag};
 use dou_cli::tagtable;
@@ -63,12 +64,26 @@ enum Command {
     List {
         #[command(flatten)]
         filter: FilterArgs,
+        /// 排序：标记日期（新的在前）、评分（高的在前）、书名或出版时间（新的在前）
+        #[arg(long, value_parser = ["marked", "rating", "title", "pubdate"], default_value = "marked")]
+        sort: String,
         /// 最多返回多少条
         #[arg(long, default_value_t = 50)]
         limit: usize,
         /// 返回全部
         #[arg(long, conflicts_with = "limit")]
         all: bool,
+    },
+    /// 统计本地记录：各年读过多少、评分分布、常读的作者等
+    Stats {
+        #[command(flatten)]
+        filter: FilterArgs,
+        /// 按什么统计，可重复；省略时显示概览
+        #[arg(long, value_parser = Dimension::NAMES)]
+        by: Vec<String>,
+        /// 每项最多列出多少个，0 为全部
+        #[arg(long, default_value_t = 10)]
+        limit: usize,
     },
     /// 列出标签库、使用次数和批准过的标签
     Tags,
@@ -240,6 +255,24 @@ struct FilterArgs {
     /// 标记日期不早于某天
     #[arg(long)]
     marked_after: Option<String>,
+    /// 作者包含这段文字
+    #[arg(long)]
+    author: Option<String>,
+    /// 出版社包含这段文字
+    #[arg(long)]
+    press: Option<String>,
+    /// 评分正好是 1 到 5；- 表示没有评分
+    #[arg(long, allow_hyphen_values = true, conflicts_with = "min_rating")]
+    rating: Option<String>,
+    /// 评分不低于
+    #[arg(long, value_parser = clap::value_parser!(u8).range(1..=5))]
+    min_rating: Option<u8>,
+    /// 只要写过短评的
+    #[arg(long, conflicts_with = "uncommented")]
+    commented: bool,
+    /// 只要没写短评的
+    #[arg(long)]
+    uncommented: bool,
 }
 
 #[derive(Args)]
@@ -382,8 +415,20 @@ fn dispatch(app: &mut App, command: Command) -> Result<Output> {
             Ok(account(&session))
         }
         Command::Sync => app.sync(),
-        Command::List { filter, limit, all } => {
-            let records = app.select(&filter)?;
+        Command::List {
+            filter,
+            sort,
+            limit,
+            all,
+        } => {
+            let mut records = app.select(&filter)?;
+            // 本地库读出来就是按标记日期排的。
+            match sort.as_str() {
+                "rating" => records.sort_by_key(|r| std::cmp::Reverse(r.state.rating)),
+                "title" => records.sort_by(|a, b| a.title.cmp(&b.title)),
+                "pubdate" => records.sort_by_key(|r| std::cmp::Reverse(pub_order(&r.pubdate))),
+                _ => {}
+            }
             let total = records.len();
             let shown = &records[..if all { total } else { total.min(limit) }];
             let mut out: Output = json!({
@@ -395,6 +440,13 @@ fn dispatch(app: &mut App, command: Command) -> Result<Output> {
             .into();
             out.table = Some(record_table(shown));
             Ok(out)
+        }
+        Command::Stats { filter, by, limit } => {
+            let by = by
+                .iter()
+                .map(|b| Dimension::parse(b))
+                .collect::<Result<Vec<_>>>()?;
+            app.stats(&filter, by, limit)
         }
         Command::Tags => app.tags(),
         Command::Tag(command) => app.tag(command),
@@ -595,6 +647,11 @@ impl App {
             query: args.query.clone(),
             marked_before: args.marked_before.clone(),
             marked_after: args.marked_after.clone(),
+            author: args.author.clone(),
+            press: args.press.clone(),
+            rating: args.rating.as_deref().map(plan::parse_rating).transpose()?,
+            min_rating: args.min_rating,
+            commented: (args.commented || args.uncommented).then_some(args.commented),
         };
         let store = self.store()?;
         if store.last_sync()?.is_none() && store.records(KIND)?.is_empty() {
@@ -603,6 +660,75 @@ impl App {
         let mut records = store.records(KIND)?;
         records.retain(|r| filter.matches(r));
         Ok(records)
+    }
+
+    fn stats(&self, filter: &FilterArgs, by: Vec<Dimension>, limit: usize) -> Result<Output> {
+        let records = self.select(filter)?;
+        let store = self.store()?;
+        let tags = store.tags()?;
+        let by = if by.is_empty() {
+            Dimension::OVERVIEW.to_vec()
+        } else {
+            by
+        };
+        let ratings: Vec<u32> = records
+            .iter()
+            .filter_map(|r| r.state.rating.map(u32::from))
+            .collect();
+        let average = (!ratings.is_empty()).then(|| {
+            let average = f64::from(ratings.iter().sum::<u32>()) / ratings.len() as f64;
+            (average * 100.0).round() / 100.0
+        });
+
+        let mut table = new_table(&["统计", "名称", "本数"]);
+        let mut groups = serde_json::Map::new();
+        for dimension in &by {
+            let mut counts = stats::count(&records, *dimension, &tags);
+            let distinct = counts.len();
+            if limit > 0 {
+                counts.truncate(limit);
+            }
+            for (i, c) in counts.iter().enumerate() {
+                let label = if i == 0 { dimension.label() } else { "" };
+                table.add_row([label, &c.name, &c.books.to_string()]);
+            }
+            groups.insert(
+                dimension.name().into(),
+                json!({"distinct": distinct, "counts": counts}),
+            );
+        }
+        let mut out: Output = json!({
+            "books": records.len(), "rated": ratings.len(), "average_rating": average,
+            "groups": groups,
+        })
+        .into();
+        out.table = Some(table);
+        if by
+            .iter()
+            .any(|d| matches!(d, Dimension::Year | Dimension::Month))
+        {
+            // 用 dou 改状态会让标记日期变成当天，按它算会让那一天的数量虚高。
+            let changed: BTreeSet<(String, Option<String>)> = store
+                .writes(None, None)?
+                .into_iter()
+                .filter(|w| match (&w.before, &w.after) {
+                    (Some(b), Some(a)) => a.status != b.status,
+                    _ => false,
+                })
+                .map(|w| (w.id, w.marked_at_after))
+                .collect();
+            let unclear = records
+                .iter()
+                .filter(|r| r.read_date.is_none())
+                .filter(|r| changed.contains(&(r.id.clone(), r.marked_at.clone())))
+                .count();
+            if unclear > 0 {
+                out.notices.push(format!(
+                    "年份和月份优先用“读过日期”，没填的用标记日期。其中 {unclear} 本的标记日期是用 dou 改状态那天，不一定是读完的时间；可以在清单里补填“读过日期”"
+                ));
+            }
+        }
+        Ok(out)
     }
 
     fn tags(&self) -> Result<Output> {
@@ -1091,6 +1217,14 @@ impl App {
             }
         }
     }
+}
+
+/// 出版时间写法不一（2023-2、2023-10、2001年1月1日），取出数字才能比较先后。
+fn pub_order(pubdate: &str) -> Vec<u32> {
+    pubdate
+        .split(|c: char| !c.is_ascii_digit())
+        .filter_map(|n| n.parse().ok())
+        .collect()
 }
 
 /// 逐本读取网页列表里有、列表接口却漏掉的记录。

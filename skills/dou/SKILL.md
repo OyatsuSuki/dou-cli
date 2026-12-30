@@ -14,7 +14,9 @@ description: 用 dou 命令查询、备份和修改用户自己的豆瓣图书�
 
 ## 查询
 
-先 `dou sync`，再用 `dou list` 和 `dou tags` 查本地数据。筛选：`--status`、`--tag`、`--untagged`、`--query`、`--marked-before`、`--marked-after`。`dou list` 默认返回 50 条，`total` 大于 `returned` 时加 `--all`。
+先 `dou sync`，再用 `dou list` 和 `dou tags` 查本地数据。筛选：`--status`、`--tag`、`--untagged`、`--query`、`--marked-before`、`--marked-after`、`--author`、`--press`、`--rating`（`-` 为没有评分）、`--min-rating`、`--commented`、`--uncommented`。`--sort` 可选 marked、rating、title、pubdate。
+
+数量、分布、排行这类问题用 `dou stats`，不要自己数。`--by` 可重复，可选 status、year、month、rating、author、press、tag、pub-year；`distinct` 是总项数，`counts` 只列前 10 项，要全部时加 `--limit 0`。`dou list` 默认返回 50 条，`total` 大于 `returned` 时加 `--all`。
 
 ## 批量修改
 

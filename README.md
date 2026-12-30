@@ -112,6 +112,18 @@ dou plan run <清单>.xlsx --apply # 写入豆瓣
 
 **默认不发广播。** 想让某几本发到个人动态，在清单的“发广播”列勾上 ☑。清单里没有这一列或留空的书，以及用 `dou set` 修改时，可以加 `--broadcast`。
 
+## 查询和统计
+
+```bash
+dou list --author 谢林 --rating - --table           # 谢林的书里还没评分的
+dou stats --table                                  # 概览：状态、年份、评分、作者、出版社、标签
+dou stats --status 读过 --by month --by author     # 只看某几项
+```
+
+`list`、`stats` 和导出清单用同一套筛选条件：`--status`、`--tag`、`--untagged`、`--query`、`--author`、`--press`、`--rating`（`-` 为没有评分）、`--min-rating`、`--commented`、`--uncommented`、`--marked-before`、`--marked-after`。`list` 还可以用 `--sort` 按标记日期、评分、书名或出版时间排序。
+
+年份和月份优先用你填的“读过日期”，没填的用标记日期。批量改过状态的书，标记日期是改的那天，统计时会提示有多少本是这种情况。同一位作者的“[德]谢林”“[德] 谢林”会合并计数；标签表里有这个人时，外文写法也会合并。
+
 ## 其他命令
 
 ```bash

@@ -371,10 +371,21 @@ pub struct Filter {
     pub query: Option<String>,
     pub marked_before: Option<String>,
     pub marked_after: Option<String>,
+    pub author: Option<String>,
+    pub press: Option<String>,
+    /// `Some(None)` 表示还没有评分。
+    pub rating: Option<Option<u8>>,
+    pub min_rating: Option<u8>,
+    /// 有没有短评。
+    pub commented: Option<bool>,
 }
 
 impl Filter {
     pub fn matches(&self, r: &Record) -> bool {
+        let any_contains = |texts: &[String], part: &str| {
+            let part = part.to_lowercase();
+            texts.iter().any(|t| t.to_lowercase().contains(&part))
+        };
         let day = r.marked_at.as_deref().and_then(|t| t.get(..10));
         self.status.is_none_or(|s| s == r.state.status)
             && self.tag.as_ref().is_none_or(|t| r.state.tags.contains(t))
@@ -387,6 +398,11 @@ impl Filter {
                 .marked_after
                 .as_deref()
                 .is_none_or(|d| day.is_some_and(|x| x >= d))
+            && (self.author.as_ref()).is_none_or(|a| any_contains(&r.authors, a))
+            && (self.press.as_ref()).is_none_or(|p| any_contains(&r.press, p))
+            && self.rating.is_none_or(|x| r.state.rating == x)
+            && (self.min_rating).is_none_or(|x| r.state.rating.is_some_and(|y| y >= x))
+            && (self.commented).is_none_or(|c| c != r.state.comment.is_empty())
             && self.query.as_ref().is_none_or(|q| {
                 let q = q.to_lowercase();
                 std::iter::once(&r.title)

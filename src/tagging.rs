@@ -74,6 +74,10 @@ impl Tag {
         std::iter::once(self.name.as_str()).chain(self.aliases.iter().map(String::as_str))
     }
 
+    pub fn is_mentioned_in(&self, text: &str) -> bool {
+        self.names().any(|name| mentions(text, name))
+    }
+
     pub fn is_called(&self, name: &str) -> bool {
         self.names().any(|n| n.eq_ignore_ascii_case(name))
     }
@@ -116,7 +120,7 @@ pub fn suggest(tags: &[Tag], record: &Record, details: &Details) -> Vec<Clue> {
 }
 
 fn basis(tag: &Tag, record: &Record, details: &Details) -> Option<&'static str> {
-    let mentioned = |text: &str| tag.names().any(|name| mentions(text, name));
+    let mentioned = |text: &str| tag.is_mentioned_in(text);
     if tag.group == Group::Person && record.authors.iter().any(|a| mentioned(a)) {
         Some("作者")
     } else if mentioned(&record.title) || mentioned(&details.subtitle) {

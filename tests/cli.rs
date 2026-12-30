@@ -1248,3 +1248,78 @@ fn books_are_tagged_with_approved_tags_only() {
         "invalid_input",
     );
 }
+
+#[test]
+fn statistics_count_filtered_books_and_admit_unclear_dates() {
+    let w = World::new();
+    {
+        let mut site = w.site.lock().unwrap();
+        site.works.get_mut("2").unwrap()["author"] = json!(["[中] 某作者", "[中]某作者"]);
+    }
+    w.ok(&["sync"]);
+    w.ok(&["set", "4", "--rating", "4", "--apply"]);
+    w.plan("id,new_status,read_date\n1,done,2013-05\n2,done,\n");
+    w.ok(&[
+        "plan",
+        "run",
+        "plan.csv",
+        "--apply",
+        "--on-date-change",
+        "accept",
+    ]);
+
+    let counts = |data: &Value, by: &str| -> Vec<(String, u64)> {
+        let counts = data["groups"][by]["counts"].as_array().unwrap();
+        let pair = |c: &Value| {
+            (
+                c["name"].as_str().unwrap().to_string(),
+                c["books"].as_u64().unwrap(),
+            )
+        };
+        counts.iter().map(pair).collect()
+    };
+    let pairs = |list: &[(&str, u64)]| -> Vec<(String, u64)> {
+        list.iter().map(|(n, c)| (n.to_string(), *c)).collect()
+    };
+    let (_, out) = w.run(&["stats", "--status", "done"]);
+    let data = &out["data"];
+    assert_eq!(
+        (&data["books"], &data["average_rating"]),
+        (&json!(3), &json!(4.0))
+    );
+    // 填过读过日期的按它算；只有《三体》的日期说不准。
+    assert_eq!(
+        counts(data, "year"),
+        pairs(&[("2026", 1), ("2019", 1), ("2013", 1)])
+    );
+    assert!(
+        out["notices"][0].as_str().unwrap().contains("其中 1 本"),
+        "{out}"
+    );
+    assert_eq!(counts(data, "author"), pairs(&[("某作者", 3)]));
+    assert_eq!(counts(data, "rating"), pairs(&[("无", 2), ("4 星", 1)]));
+
+    let tags = w.ok(&["stats", "--by", "tag", "--limit", "1"]);
+    assert_eq!(tags["groups"]["tag"]["distinct"], 4);
+    assert_eq!(counts(&tags, "tag").len(), 1);
+}
+
+#[test]
+fn lists_can_be_filtered_and_sorted() {
+    let w = World::new();
+    w.ok(&["set", "4", "--rating", "4", "--apply"]);
+    let ids = |args: &[&str]| -> Vec<String> {
+        let data = w.ok(&[&["list"], args].concat());
+        let records = data["records"].as_array().unwrap();
+        records
+            .iter()
+            .map(|r| r["id"].as_str().unwrap().to_string())
+            .collect()
+    };
+    assert_eq!(ids(&["--min-rating", "4"]), ["4"]);
+    assert_eq!(ids(&["--rating", "-"]), ["3", "2", "1"]);
+    assert_eq!(ids(&["--commented"]), ["4", "2"]);
+    assert_eq!(ids(&["--uncommented", "--press", "出版"]), ["3", "1"]);
+    assert_eq!(ids(&["--author", "没有这个人"]), [""; 0]);
+    assert_eq!(ids(&["--sort", "rating"])[0], "4");
+}
