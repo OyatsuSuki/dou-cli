@@ -1,0 +1,742 @@
+//! 用本机的模拟豆瓣运行真正的 dou 程序，检查用户能观察到的结果。
+
+use serde_json::{Value, json};
+use std::collections::BTreeMap;
+use std::path::PathBuf;
+use std::process::Command;
+use std::sync::{Arc, Mutex};
+
+#[derive(Default)]
+struct Site {
+    works: BTreeMap<String, Value>,
+    /// 收到的写入请求：路径和表单。
+    posts: Vec<(String, BTreeMap<String, String>)>,
+    /// 写入成功多少次后开始限流。
+    block_after: Option<usize>,
+    /// 模拟豆瓣忽略“仅自己可见”。
+    ignore_private: bool,
+    /// 列表接口隐藏最后一条，但总数不变。
+    hide_last: bool,
+    login_polls: usize,
+}
+
+struct World {
+    home: tempfile::TempDir,
+    url: String,
+    site: Arc<Mutex<Site>>,
+}
+
+fn interest(status: &str, comment: &str, tags: &[&str], date: &str) -> Value {
+    json!({
+        "status": status, "rating": null, "comment": comment, "tags": tags,
+        "is_private": false, "create_time": format!("{date} 08:00:00"),
+    })
+}
+
+fn work(id: &str, title: &str, interest: Value) -> (String, Value) {
+    let work = json!({
+        "id": id, "title": title, "author": ["某作者"], "press": ["某出版社"],
+        "pubdate": ["2010-1"], "interest": interest,
+    });
+    (id.to_string(), work)
+}
+
+impl World {
+    /// 三本想读、一本读过，并已登录和同步。
+    fn new() -> Self {
+        let world = Self::logged_out();
+        std::fs::write(
+            world.path("session.json"),
+            json!({"dbcl2": "42:secret", "ck": "CK", "bid": null, "user_id": "42", "name": "测试"})
+                .to_string(),
+        )
+        .unwrap();
+        world.ok(&["sync"]);
+        world
+    }
+
+    fn logged_out() -> Self {
+        let site = Arc::new(Mutex::new(Site {
+            works: BTreeMap::from([
+                work(
+                    "1",
+                    "国富论",
+                    interest("mark", "", &["经济", "历史"], "2012-03-04"),
+                ),
+                work("2", "三体", interest("mark", "朋友推荐", &[], "2015-06-07")),
+                work("3", "没读的书", interest("mark", "", &[], "2020-01-02")),
+                work("4", "活着", interest("done", "好", &["小说"], "2019-01-01")),
+                work("9", "没标记过的书", Value::Null),
+            ]),
+            ..Site::default()
+        }));
+        let server = tiny_http::Server::http("127.0.0.1:0").unwrap();
+        let url = format!("http://{}", server.server_addr());
+        let shared = site.clone();
+        std::thread::spawn(move || {
+            for request in server.incoming_requests() {
+                serve(request, &shared);
+            }
+        });
+        let home = tempfile::tempdir().unwrap();
+        std::fs::write(
+            home.path().join("config.toml"),
+            "request_interval_ms = \"0\"\n",
+        )
+        .unwrap();
+        World { home, url, site }
+    }
+
+    fn path(&self, name: &str) -> PathBuf {
+        self.home.path().join(name)
+    }
+
+    fn run_with_input(&self, args: &[&str], input: &str) -> (i32, Value) {
+        use std::io::Write;
+        use std::process::Stdio;
+        let mut child = Command::new(env!("CARGO_BIN_EXE_dou"))
+            .args(args)
+            .current_dir(self.home.path())
+            .env("DOU_HOME", self.home.path())
+            .env("DOU_TEST_SERVER", &self.url)
+            .env("NO_PROXY", "127.0.0.1")
+            .env("no_proxy", "127.0.0.1")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        child
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(input.as_bytes())
+            .unwrap();
+        let out = child.wait_with_output().unwrap();
+        let stdout = String::from_utf8(out.stdout).unwrap();
+        let value = serde_json::from_str(&stdout).unwrap_or_else(|_| {
+            panic!(
+                "不是 JSON：{stdout}\n{}",
+                String::from_utf8_lossy(&out.stderr)
+            )
+        });
+        (out.status.code().unwrap(), value)
+    }
+
+    fn run(&self, args: &[&str]) -> (i32, Value) {
+        self.run_with_input(args, "")
+    }
+
+    fn ok(&self, args: &[&str]) -> Value {
+        let (code, value) = self.run(args);
+        assert_eq!(code, 0, "{args:?} → {value:#}");
+        value["data"].clone()
+    }
+
+    fn fails(&self, args: &[&str], code: i32, error: &str) -> String {
+        let (actual, value) = self.run(args);
+        assert_eq!(
+            (actual, value["error"]["code"].as_str()),
+            (code, Some(error)),
+            "{args:?} → {value:#}"
+        );
+        value["error"]["message"].as_str().unwrap().to_string()
+    }
+
+    fn live(&self, id: &str) -> Value {
+        self.site.lock().unwrap().works[id]["interest"].clone()
+    }
+
+    fn posts(&self) -> Vec<(String, BTreeMap<String, String>)> {
+        self.site.lock().unwrap().posts.clone()
+    }
+
+    fn plan(&self, text: &str) {
+        std::fs::write(self.path("plan.csv"), text).unwrap();
+    }
+}
+
+fn serve(mut request: tiny_http::Request, site: &Mutex<Site>) {
+    let mut body = String::new();
+    request.as_reader().read_to_string(&mut body).unwrap();
+    let url = request.url().to_string();
+    let (path, query) = url.split_once('?').unwrap_or((&url, ""));
+    let logged_in = request
+        .headers()
+        .iter()
+        .any(|h| h.field.equiv("Cookie") && h.value.as_str().contains("dbcl2=\"42:secret\""));
+    let form = parse_form(&body);
+    let query = parse_form(query);
+    let is_post = *request.method() == tiny_http::Method::Post;
+    let (status, value, header) = respond(
+        &mut site.lock().unwrap(),
+        path,
+        &query,
+        form,
+        is_post,
+        logged_in,
+    );
+    let mut response = tiny_http::Response::from_string(value.to_string()).with_status_code(status);
+    if let Some((name, value)) = header {
+        response.add_header(tiny_http::Header::from_bytes(name, value).unwrap());
+    }
+    let _ = request.respond(response);
+}
+
+type Reply = (u16, Value, Option<(&'static str, String)>);
+
+fn respond(
+    site: &mut Site,
+    path: &str,
+    query: &BTreeMap<String, String>,
+    form: BTreeMap<String, String>,
+    is_post: bool,
+    logged_in: bool,
+) -> Reply {
+    if path == "/j/mobile/login/qrlogin_code" {
+        let payload = json!({"code": "QR", "login_url": "https://example.invalid/qr", "img": "https://example.invalid/qr.png"});
+        return (200, json!({"status": "success", "payload": payload}), None);
+    }
+    if path == "/j/mobile/login/qrlogin_status" {
+        site.login_polls += 1;
+        return match site.login_polls {
+            1 => (
+                200,
+                json!({"status": "success", "payload": {"login_status": "scan"}}),
+                None,
+            ),
+            _ => (
+                200,
+                json!({"status": "success", "payload": {"login_status": "login"}}),
+                Some((
+                    "Set-Cookie",
+                    "dbcl2=\"42:secret\"; path=/; domain=.douban.com; httponly".into(),
+                )),
+            ),
+        };
+    }
+    if !logged_in {
+        return (
+            302,
+            json!({}),
+            Some((
+                "Location",
+                "https://accounts.douban.com/passport/login".into(),
+            )),
+        );
+    }
+    if path == "/mine/" {
+        return (
+            302,
+            json!({}),
+            Some(("Location", "https://www.douban.com/people/42/".into())),
+        );
+    }
+    if path == "/" {
+        return (200, json!({}), Some(("Set-Cookie", "ck=CK; path=/".into())));
+    }
+    if is_post {
+        let written = site.posts.len();
+        if site.block_after.is_some_and(|n| written >= n) {
+            return (
+                302,
+                json!({}),
+                Some(("Location", "https://sec.douban.com/c".into())),
+            );
+        }
+        assert_eq!(form["ck"], "CK");
+        site.posts.push((path.to_string(), form.clone()));
+        if path == "/j/interest/remove_interest" {
+            assert_eq!(form["type"], "book");
+            site.works.get_mut(&form["subjectId"]).unwrap()["interest"] = Value::Null;
+            return (200, json!({"r": 0, "html": ""}), None);
+        }
+        let parts: Vec<&str> = path
+            .trim_start_matches("/rexxar/api/v2/book/")
+            .split('/')
+            .collect();
+        let ignore_private = site.ignore_private;
+        let record = &mut site.works.get_mut(parts[0]).unwrap()["interest"];
+        let old = record["status"].clone();
+        // 状态变化时，标记日期变成今天。
+        let date = if old == parts[1] {
+            record["create_time"].clone()
+        } else {
+            json!("2026-12-30 09:00:00")
+        };
+        let rating: u8 = form.get("rating").map_or(0, |r| r.parse().unwrap());
+        *record = json!({
+            "status": parts[1],
+            "rating": if rating == 0 { Value::Null } else { json!({"value": rating, "max": 5}) },
+            "comment": form["comment"],
+            "tags": form["tags"].split(',').filter(|t| !t.is_empty()).collect::<Vec<_>>(),
+            "is_private": form["is_private"] == "1" && !ignore_private,
+            "create_time": date,
+        });
+        return (200, record.clone(), None);
+    }
+    if path == "/rexxar/api/v2/user/42" {
+        return (200, json!({"id": "42", "name": "测试"}), None);
+    }
+    if path == "/rexxar/api/v2/user/42/interests" {
+        let start: usize = query["start"].parse().unwrap();
+        let count: usize = query["count"].parse().unwrap();
+        let mut items: Vec<Value> = site
+            .works
+            .values()
+            .filter(|w| w["interest"]["status"] == query["status"].as_str())
+            .map(|w| {
+                let mut item = w["interest"].clone();
+                item["subject"] = w.clone();
+                item
+            })
+            .collect();
+        let total = items.len();
+        if site.hide_last {
+            items.pop();
+        }
+        let page: Vec<_> = items.into_iter().skip(start).take(count).collect();
+        return (
+            200,
+            json!({"total": total, "start": start, "count": count, "interests": page}),
+            None,
+        );
+    }
+    if let Some(work) = path
+        .strip_prefix("/rexxar/api/v2/book/")
+        .and_then(|id| site.works.get(id))
+    {
+        return (200, work.clone(), None);
+    }
+    (
+        404,
+        json!({"msg": "not_found", "code": 404, "localized_message": "要访问的内容不存在"}),
+        None,
+    )
+}
+
+fn parse_form(text: &str) -> BTreeMap<String, String> {
+    text.split('&')
+        .filter_map(|pair| pair.split_once('='))
+        .map(|(k, v)| (decode(k), decode(v)))
+        .collect()
+}
+
+fn decode(text: &str) -> String {
+    let mut out = Vec::new();
+    let mut bytes = text.bytes();
+    while let Some(b) = bytes.next() {
+        match b {
+            b'+' => out.push(b' '),
+            b'%' => {
+                let hex = [bytes.next().unwrap(), bytes.next().unwrap()];
+                out.push(u8::from_str_radix(std::str::from_utf8(&hex).unwrap(), 16).unwrap());
+            }
+            _ => out.push(b),
+        }
+    }
+    String::from_utf8(out).unwrap()
+}
+
+const EDITED: &str = "id,new_status,new_rating,new_comment,new_tags,read_date\n\
+    1,读过,5,\"重读仍有收获, 推荐\",,2013-05\n\
+    2,done,,,科幻 小说,\n\
+    3,,,,,\n";
+
+#[test]
+fn wish_books_become_read_with_their_own_edits() {
+    let w = World::new();
+    w.plan(EDITED);
+    let report = w.ok(&[
+        "plan",
+        "run",
+        "plan.csv",
+        "--apply",
+        "--on-date-change",
+        "accept",
+    ]);
+    assert_eq!(report["summary"], json!({"applied": 2}));
+
+    let first = w.live("1");
+    assert_eq!(first["status"], "done");
+    assert_eq!(first["rating"]["value"], 5);
+    assert_eq!(first["comment"], "重读仍有收获, 推荐");
+    assert_eq!(first["tags"], json!(["经济", "历史"]), "没改的标签要保留");
+    let second = w.live("2");
+    assert_eq!(
+        (&second["comment"], &second["tags"]),
+        (&json!("朋友推荐"), &json!(["科幻", "小说"]))
+    );
+    assert_eq!(w.live("3")["status"], "mark");
+    assert!(
+        w.posts().iter().all(|(_, form)| form["sync_douban"] == "0"),
+        "默认不发广播"
+    );
+
+    let read = w.ok(&["list", "--status", "读过", "--query", "国富论"]);
+    assert_eq!(read["records"][0]["read_date"], "2013-05");
+    let history = w.ok(&["history", "--id", "1"]);
+    assert_eq!(
+        history["writes"][0]["marked_at_before"], "2012-03-04 08:00:00",
+        "原日期可查"
+    );
+}
+
+#[test]
+fn preview_is_the_default_and_writes_nothing() {
+    let w = World::new();
+    w.plan(EDITED);
+    let report = w.ok(&["plan", "run", "plan.csv"]);
+    assert_eq!(report["summary"], json!({"planned": 2}));
+    let set = w.ok(&["set", "4", "--rating", "4"]);
+    assert_eq!(set["rows"][0]["after"]["rating"], 4);
+    let delete = w.ok(&["delete", "4"]);
+    assert_eq!(delete["rows"][0]["outcome"], "planned");
+    assert!(w.posts().is_empty());
+}
+
+#[test]
+fn first_use_of_each_write_command_explains_its_setting_once() {
+    let w = World::new();
+    for (args, key) in [
+        (["set", "4", "--rating=4"].as_slice(), "write_single"),
+        (&["delete", "4"], "write_delete"),
+    ] {
+        let notices = |v: &Value| v["notices"].to_string();
+        assert!(notices(&w.run(args).1).contains(key));
+        assert!(!notices(&w.run(args).1).contains(key));
+    }
+}
+
+#[test]
+fn status_changes_stop_until_the_user_decides_about_dates() {
+    let w = World::new();
+    w.plan(EDITED);
+    let message = w.fails(
+        &["plan", "run", "plan.csv", "--apply"],
+        6,
+        "date_decision_required",
+    );
+    assert!(message.contains("2 条"));
+    assert!(w.posts().is_empty());
+
+    w.ok(&["config", "set", "on_date_change", "comment"]);
+    w.ok(&["plan", "run", "plan.csv", "--apply"]);
+    assert_eq!(
+        w.live("1")["comment"],
+        "重读仍有收获, 推荐 （想读于 2012-03-04，读过于 2013-05）"
+    );
+    assert_eq!(w.live("2")["comment"], "朋友推荐 （想读于 2015-06-07）");
+
+    // 没有改变状态的修改不需要做决定。
+    w.ok(&["config", "set", "on_date_change", "ask"]);
+    w.ok(&["set", "4", "--rating", "4", "--apply"]);
+}
+
+#[test]
+fn interrupted_plan_resumes_without_repeating_writes() {
+    for policy in ["accept", "comment"] {
+        let w = World::new();
+        w.ok(&["config", "set", "on_date_change", policy]);
+        w.ok(&["plan", "export", "-o", "full.csv"]);
+        let csv = std::fs::read_to_string(w.path("full.csv")).unwrap();
+        w.plan(&fill_status(&csv, &["1", "2", "3"]));
+
+        w.site.lock().unwrap().block_after = Some(1);
+        let (code, out) = w.run(&["plan", "run", "plan.csv", "--apply"]);
+        assert_eq!(code, 4);
+        assert_eq!(out["data"]["summary"], json!({"applied": 1, "pending": 2}));
+
+        w.site.lock().unwrap().block_after = None;
+        let resumed = w.ok(&["plan", "run", "plan.csv", "--apply"]);
+        assert_eq!(
+            resumed["summary"],
+            json!({"applied": 2, "unchanged": 1}),
+            "{policy}"
+        );
+        assert_eq!(w.posts().len(), 3);
+    }
+}
+
+/// 像用户在表格软件里那样，在导出的清单里把几本书改为读过。
+fn fill_status(csv: &str, ids: &[&str]) -> String {
+    let mut lines = csv.lines();
+    let header = lines.next().unwrap();
+    assert!(header.ends_with("rev,new_status,new_rating,new_comment,new_tags,read_date"));
+    let mut out = format!("{header}\n");
+    for line in lines {
+        let id = line.split(',').next().unwrap();
+        match line.strip_suffix(",,,,,") {
+            Some(rest) if ids.contains(&id) => out.push_str(&format!("{rest},读过,,,,\n")),
+            _ => out.push_str(&format!("{line}\n")),
+        }
+    }
+    out
+}
+
+#[test]
+fn records_changed_elsewhere_after_export_are_not_overwritten() {
+    let w = World::new();
+    w.plan("id,new_status\n1,done\n2,done\n");
+    w.site.lock().unwrap().works.get_mut("1").unwrap()["interest"]["comment"] =
+        json!("手机上新写的");
+    let (code, out) = w.run(&[
+        "plan",
+        "run",
+        "plan.csv",
+        "--apply",
+        "--on-date-change",
+        "accept",
+    ]);
+    assert_eq!(code, 5);
+    assert_eq!(out["data"]["summary"], json!({"applied": 1, "conflict": 1}));
+    assert_eq!(w.live("1")["status"], "mark");
+    assert_eq!(w.live("1")["comment"], "手机上新写的");
+}
+
+#[test]
+fn reusing_an_applied_plan_with_new_content_is_a_conflict_not_a_silent_skip() {
+    let w = World::new();
+    w.ok(&["plan", "export", "-o", "plan.csv"]);
+    let csv = std::fs::read_to_string(w.path("plan.csv")).unwrap();
+    let filled = fill_status(&csv, &["1"]);
+    w.plan(&filled);
+    let run = [
+        "plan",
+        "run",
+        "plan.csv",
+        "--apply",
+        "--on-date-change",
+        "accept",
+    ];
+    w.ok(&run);
+    w.plan(&filled.replace(",读过,,,,", ",读过,,后来想补的短评,,"));
+    let (code, out) = w.run(&run);
+    assert_eq!(
+        (code, &out["data"]["summary"]),
+        (5, &json!({"conflict": 1}))
+    );
+}
+
+#[test]
+fn undo_restores_a_batch() {
+    let w = World::new();
+    w.plan(EDITED);
+    let report = w.ok(&[
+        "plan",
+        "run",
+        "plan.csv",
+        "--apply",
+        "--on-date-change",
+        "accept",
+    ]);
+    let batch = report["batch"].as_str().unwrap();
+    w.ok(&["undo", batch]);
+    assert_eq!(w.live("1")["status"], "done", "撤销默认也只预览");
+    w.ok(&["undo", batch, "--apply"]);
+    for (id, comment, tags) in [
+        ("1", "", json!(["经济", "历史"])),
+        ("2", "朋友推荐", json!([])),
+    ] {
+        let live = w.live(id);
+        assert_eq!(
+            (&live["status"], &live["comment"], &live["tags"]),
+            (&json!("mark"), &json!(comment), &tags)
+        );
+    }
+}
+
+#[test]
+fn deleted_and_created_records_can_be_undone() {
+    let w = World::new();
+    let deleted = w.ok(&["delete", "4", "--apply"]);
+    assert!(w.live("4").is_null());
+    assert_eq!(w.ok(&["list", "--query", "活着"])["total"], 0);
+    w.ok(&["undo", deleted["batch"].as_str().unwrap(), "--apply"]);
+    assert_eq!(w.live("4")["comment"], "好");
+
+    let created = w.ok(&["set", "9", "--status", "wish", "--apply"]);
+    let batch = created["batch"].as_str().unwrap();
+    w.ok(&["config", "set", "write_delete", "deny"]);
+    w.fails(&["undo", batch, "--apply"], 6, "write_denied");
+    w.ok(&["config", "set", "write_delete", "preview"]);
+    w.ok(&["undo", batch, "--apply"]);
+    assert!(w.live("9").is_null());
+}
+
+#[test]
+fn write_settings_apply_to_their_own_commands() {
+    let w = World::new();
+    w.ok(&["config", "set", "write_single", "apply"]);
+    w.ok(&["set", "4", "--rating", "4"]);
+    assert_eq!(w.live("4")["rating"]["value"], 4);
+    w.ok(&["set", "4", "--rating", "2", "--preview"]);
+    w.ok(&["delete", "4"]);
+    assert_eq!(w.live("4")["rating"]["value"], 4);
+
+    w.ok(&["config", "set", "write_delete", "deny"]);
+    w.fails(&["delete", "4", "--apply"], 6, "write_denied");
+    w.ok(&["config", "set", "broadcast", "true"]);
+    w.ok(&["set", "4", "--rating", "3"]);
+    w.ok(&["set", "4", "--rating", "5", "--no-broadcast"]);
+    let shared: Vec<_> = w
+        .posts()
+        .iter()
+        .map(|(_, form)| form["sync_douban"].clone())
+        .collect();
+    assert_eq!(shared, ["0", "1", "0"]);
+    w.fails(&["config", "set", "write_batch", "yes"], 2, "invalid_input");
+}
+
+#[test]
+fn a_write_that_reads_back_differently_stops_the_batch() {
+    let w = World::new();
+    {
+        let mut site = w.site.lock().unwrap();
+        site.ignore_private = true;
+        site.works.get_mut("1").unwrap()["interest"]["is_private"] = json!(true);
+    }
+    w.ok(&["sync"]);
+    w.plan("id,new_status\n1,done\n2,done\n");
+    let (code, out) = w.run(&[
+        "plan",
+        "run",
+        "plan.csv",
+        "--apply",
+        "--on-date-change",
+        "accept",
+    ]);
+    assert_eq!(code, 5);
+    assert_eq!(
+        out["data"]["summary"],
+        json!({"unverified": 1, "pending": 1})
+    );
+    assert_eq!(w.posts().len(), 1);
+}
+
+#[test]
+fn a_plan_with_any_bad_row_is_rejected_whole() {
+    let w = World::new();
+    for (bad, hint) in [
+        ("id,new_status,new_rating\n1,done,\n2,done,6\n", "第 3 行"),
+        ("id,new_status\n1,看完\n", "第 2 行"),
+        ("id,new_status\n1,done\n1,wish\n", "重复"),
+        ("id,new_tag\n1,经济\n", "new_tag"),
+        ("title,new_status\n三体,done\n", "id"),
+        ("id,new_status\n777,done\n", "777"),
+        ("id,new_status\n1,\n", "没有填写"),
+    ] {
+        w.plan(bad);
+        let message = w.fails(
+            &[
+                "plan",
+                "run",
+                "plan.csv",
+                "--apply",
+                "--on-date-change",
+                "accept",
+            ],
+            2,
+            "invalid_input",
+        );
+        assert!(message.contains(hint), "{message}");
+    }
+    assert!(w.posts().is_empty());
+}
+
+#[test]
+fn sync_keeps_everything_and_reports_the_tag_library() {
+    let w = World::new();
+    let list = w.ok(&["list", "--status", "wish", "--marked-before", "2016-01-01"]);
+    assert_eq!(list["total"], 2);
+    let first = list["records"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|r| r["id"] == "1")
+        .unwrap();
+    assert_eq!(
+        (&first["authors"], &first["press"]),
+        (&json!(["某作者"]), &json!(["某出版社"]))
+    );
+    let tags = w.ok(&["tags"]);
+    assert_eq!(tags["tags"].as_array().unwrap().len(), 3);
+    assert_eq!(tags["untagged_records"], 2);
+
+    // 列表不完整时，不能把缺少的记录当成已移除。
+    w.site.lock().unwrap().hide_last = true;
+    assert_eq!(w.ok(&["sync"])["complete"], false);
+    assert_eq!(w.ok(&["list"])["total"], 4);
+    {
+        let mut site = w.site.lock().unwrap();
+        site.hide_last = false;
+        site.works.get_mut("3").unwrap()["interest"] = Value::Null;
+    }
+    assert_eq!(w.ok(&["sync"])["removed"], 1);
+    assert_eq!(w.ok(&["list"])["total"], 3);
+}
+
+#[test]
+fn sync_reads_every_page() {
+    let w = World::new();
+    for i in 1000..1120 {
+        let (id, value) = work(
+            &i.to_string(),
+            "书",
+            interest("mark", "", &[], "2020-01-01"),
+        );
+        w.site.lock().unwrap().works.insert(id, value);
+    }
+    let result = w.ok(&["sync"]);
+    assert_eq!(
+        (&result["by_status"]["wish"], &result["complete"]),
+        (&json!(123), &json!(true))
+    );
+}
+
+#[test]
+fn login_by_qr_or_cookie_enables_the_account() {
+    let w = World::logged_out();
+    w.fails(&["sync"], 3, "auth_required");
+    let account = w.ok(&["login"]);
+    assert_eq!(account, json!({"user_id": "42", "name": "测试"}));
+    w.ok(&["sync"]);
+    w.ok(&["set", "4", "--rating", "4", "--apply"]);
+    assert_eq!(w.ok(&["logout"])["logged_out"], true);
+    w.fails(&["whoami"], 3, "auth_required");
+
+    let (code, _) = w.run_with_input(&["login", "--cookie"], "bid=x; dbcl2=\"42:secret\"");
+    assert_eq!(code, 0);
+    let (code, _) = w.run_with_input(&["login", "--cookie"], "dbcl2=\"42:wrong\"");
+    assert_eq!(code, 3);
+    w.ok(&["whoami"]);
+}
+
+#[cfg(unix)]
+#[test]
+fn private_files_are_only_readable_by_the_owner() {
+    use std::os::unix::fs::PermissionsExt;
+    let w = World::logged_out();
+    w.ok(&["login"]);
+    w.ok(&["sync"]);
+    for name in ["session.json", "42.db"] {
+        let mode = std::fs::metadata(w.path(name))
+            .unwrap()
+            .permissions()
+            .mode();
+        assert_eq!(mode & 0o077, 0, "{name}");
+    }
+}
+
+#[test]
+fn files_are_not_overwritten_without_force() {
+    let w = World::new();
+    w.plan("用户还没执行的内容");
+    w.fails(&["plan", "export", "-o", "plan.csv"], 2, "invalid_input");
+    w.ok(&["plan", "export", "-o", "plan.csv", "--force"]);
+    w.ok(&["export", "-o", "backup.json"]);
+    w.ok(&["export", "-o", "backup.csv"]);
+    let backup: Value =
+        serde_json::from_str(&std::fs::read_to_string(w.path("backup.json")).unwrap()).unwrap();
+    assert_eq!(backup.as_array().unwrap().len(), 4);
+}

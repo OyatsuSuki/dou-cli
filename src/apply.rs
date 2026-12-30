@@ -1,0 +1,370 @@
+use crate::config::DatePolicy;
+use crate::douban::Douban;
+use crate::error::{Error, Result};
+use crate::model::{EditState, Patch, Record, Status, WorkKind, check_comment_length};
+use crate::store::{Store, WriteLog, now};
+use serde::Serialize;
+
+/// 对一个作品的一项期望改动。
+#[derive(Debug, Clone)]
+pub struct Change {
+    pub kind: WorkKind,
+    pub id: String,
+    pub title: String,
+    /// 只有现状与此版本标记一致时才写入。
+    pub expect_rev: Option<String>,
+    pub target: Target,
+    pub read_date: Option<String>,
+}
+
+#[derive(Debug, Clone)]
+pub enum Target {
+    /// 在现状上修改部分字段。
+    Patch(Patch),
+    /// 恢复成指定内容，用于撤销。`None` 表示没有记录。
+    Exact(Option<EditState>),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Outcome {
+    /// 预览：将会写入。
+    Planned,
+    Applied,
+    /// 现状已经符合要求，包括之前执行过的。
+    Unchanged,
+    /// 导出清单后，豆瓣上的记录又变过。
+    Conflict,
+    Failed,
+    /// 已提交，但没能确认结果或结果不符。
+    Unverified,
+    /// 因提前停下而没有处理。
+    Pending,
+}
+
+#[derive(Debug, Serialize)]
+pub struct Row {
+    pub id: String,
+    pub title: String,
+    pub outcome: Outcome,
+    pub before: Option<EditState>,
+    pub after: Option<EditState>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub read_date: Option<String>,
+    pub marked_at_before: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub marked_at_after: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct Report {
+    pub applied: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub batch: Option<String>,
+    pub broadcast: bool,
+    pub rows: Vec<Row>,
+    /// 提前停下的原因。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub stopped: Option<String>,
+    #[serde(skip)]
+    pub stop_error: Option<Error>,
+}
+
+impl Report {
+    pub fn count(&self, outcome: Outcome) -> usize {
+        self.rows.iter().filter(|r| r.outcome == outcome).count()
+    }
+
+    /// 是否每一行都已到位。
+    pub fn is_complete(&self) -> bool {
+        self.rows.iter().all(|r| {
+            matches!(
+                r.outcome,
+                Outcome::Planned | Outcome::Applied | Outcome::Unchanged
+            )
+        })
+    }
+}
+
+enum Step {
+    Write(Option<EditState>),
+    Skip(Outcome),
+}
+
+pub struct Engine<'a> {
+    pub douban: &'a Douban,
+    pub store: &'a mut Store,
+    pub date_policy: DatePolicy,
+    pub broadcast: bool,
+}
+
+impl Engine<'_> {
+    /// 用给定的现状预览，不访问豆瓣。
+    pub fn preview(
+        &self,
+        changes: &[Change],
+        current: impl Fn(&Change) -> Result<Option<Record>>,
+    ) -> Result<Report> {
+        let mut rows = Vec::new();
+        for change in changes {
+            let before = current(change)?;
+            let mut row = new_row(change, before.as_ref());
+            match self.decide(change, before.as_ref()) {
+                Ok(Step::Write(after)) => {
+                    row.outcome = Outcome::Planned;
+                    row.after = after;
+                }
+                Ok(Step::Skip(outcome)) => row.outcome = outcome,
+                Err(e) => {
+                    row.outcome = Outcome::Failed;
+                    row.error = Some(e.to_string());
+                }
+            }
+            rows.push(row);
+        }
+        Ok(Report {
+            applied: false,
+            batch: None,
+            broadcast: self.broadcast,
+            rows,
+            stopped: None,
+            stop_error: None,
+        })
+    }
+
+    /// 改状态可能改变标记日期；用户还没决定怎么处理时，在写任何一条之前停下。
+    pub fn check_date_policy(&self, preview: &Report, changes: &[Change]) -> Result<()> {
+        if self.date_policy != DatePolicy::Ask {
+            return Ok(());
+        }
+        let affected = preview
+            .rows
+            .iter()
+            .zip(changes)
+            .filter(|(row, change)| {
+                matches!(change.target, Target::Patch(_))
+                    && row.outcome == Outcome::Planned
+                    && matches!((&row.before, &row.after), (Some(b), Some(a)) if a.status != b.status)
+            })
+            .count();
+        if affected == 0 {
+            return Ok(());
+        }
+        Err(Error::DateDecision(format!(
+            "有 {affected} 条记录会改变状态，豆瓣可能把它们的标记日期改成今天，且无法改回。尚未写入任何内容，请由用户选择：\
+             accept 接受新日期（原日期留在本地，可用 dou history 查看）；comment 把原日期附在短评末尾。\
+             只对本次生效：加 --on-date-change <选项>；长期生效：dou config set on_date_change <选项>"
+        )))
+    }
+
+    pub fn run(&mut self, changes: &[Change], progress: impl Fn(usize, &Row)) -> Result<Report> {
+        let batch = chrono::Local::now().format("%Y%m%d-%H%M%S-%3f").to_string();
+        let mut report = Report {
+            applied: true,
+            batch: None,
+            broadcast: self.broadcast,
+            rows: Vec::new(),
+            stopped: None,
+            stop_error: None,
+        };
+        for (index, change) in changes.iter().enumerate() {
+            let mut row = new_row(change, None);
+            if report.stopped.is_none() {
+                if let Err(e) = self.run_one(change, &batch, &mut row) {
+                    row.error = Some(e.to_string());
+                    // 已提交但未确认的结果不能当作普通失败，必须停下。
+                    let stop = row.outcome == Outcome::Unverified || !e.is_local_to_work();
+                    if row.outcome == Outcome::Pending && !stop {
+                        row.outcome = Outcome::Failed;
+                    }
+                    if stop {
+                        report.stopped = Some(e.to_string());
+                        report.stop_error = Some(e);
+                    }
+                }
+                if matches!(row.outcome, Outcome::Applied | Outcome::Unverified) {
+                    report.batch = Some(batch.clone());
+                }
+                progress(index + 1, &row);
+            }
+            report.rows.push(row);
+        }
+        Ok(report)
+    }
+
+    fn run_one(&mut self, change: &Change, batch: &str, row: &mut Row) -> Result<()> {
+        let (kind, id) = (change.kind, change.id.as_str());
+        let (title, live) = self.douban.my_record(kind, id)?;
+        row.title = title;
+        row.before = live.as_ref().map(|r| r.state.clone());
+        row.marked_at_before = live.as_ref().and_then(|r| r.marked_at.clone());
+
+        let after = match self.decide(change, live.as_ref())? {
+            Step::Skip(outcome) => {
+                row.outcome = outcome;
+                if outcome == Outcome::Unchanged {
+                    self.save_read_date(change)?;
+                }
+                return Ok(());
+            }
+            Step::Write(after) => after,
+        };
+        row.after = after.clone();
+        let seq = self.store.begin_write(&WriteLog {
+            batch: batch.into(),
+            at: now(),
+            kind,
+            id: id.into(),
+            title: row.title.clone(),
+            before: row.before.clone(),
+            after: after.clone(),
+            outcome: String::new(),
+            error: None,
+            marked_at_before: row.marked_at_before.clone(),
+            marked_at_after: None,
+        })?;
+
+        let written = match &after {
+            Some(state) => self.douban.write(kind, id, state, self.broadcast),
+            None => self.douban.delete(kind, id),
+        };
+        if let Err(e) = written {
+            // 豆瓣明确拒绝时没有写入；断网等情况则不知道有没有写入。
+            let rejected = match e {
+                Error::Api { status, .. } => status < 500,
+                Error::Auth(_) | Error::Blocked(_) => true,
+                _ => false,
+            };
+            if !rejected {
+                row.outcome = Outcome::Unverified;
+            }
+            let outcome = if rejected { "failed" } else { "unverified" };
+            self.store.fail_write(seq, outcome, &e.to_string())?;
+            return Err(e);
+        }
+
+        row.outcome = Outcome::Unverified;
+        let checked = self.douban.my_record(kind, id).and_then(|(_, now)| {
+            let actual = now.as_ref().map(|r| &r.state);
+            if same(actual, after.as_ref()) {
+                return Ok(now);
+            }
+            Err(Error::Parse(format!(
+                "写入后读回的内容与预期不同。预期 {}，实际 {}",
+                serde_json::to_string(&after)?,
+                serde_json::to_string(&actual)?
+            )))
+        });
+        match checked {
+            Ok(now) => {
+                row.outcome = Outcome::Applied;
+                row.marked_at_after = now.as_ref().and_then(|r| r.marked_at.clone());
+                self.store.finish_write(seq, kind, id, now.as_ref())?;
+                self.save_read_date(change)
+            }
+            Err(e) => {
+                self.store.fail_write(seq, "unverified", &e.to_string())?;
+                Err(e)
+            }
+        }
+    }
+
+    fn save_read_date(&self, change: &Change) -> Result<()> {
+        match &change.read_date {
+            Some(date) => self.store.save_read_date(change.kind, &change.id, date),
+            None => Ok(()),
+        }
+    }
+
+    fn decide(&self, change: &Change, live: Option<&Record>) -> Result<Step> {
+        let state = live.map(|r| &r.state);
+        let marked_at = live.and_then(|r| r.marked_at.as_deref());
+        let after = self.desired(change, state, marked_at)?;
+        if same(state, after.as_ref()) || self.already_done(change, state)? {
+            return Ok(Step::Skip(Outcome::Unchanged));
+        }
+        let rev = state.map(EditState::rev);
+        if change.expect_rev.is_some() && change.expect_rev != rev {
+            return Ok(Step::Skip(Outcome::Conflict));
+        }
+        Ok(Step::Write(after))
+    }
+
+    /// 从给定现状出发，这项改动应得到的内容。
+    fn desired(
+        &self,
+        change: &Change,
+        before: Option<&EditState>,
+        marked_at: Option<&str>,
+    ) -> Result<Option<EditState>> {
+        let patch = match &change.target {
+            Target::Exact(exact) => return Ok(exact.clone()),
+            Target::Patch(patch) => patch,
+        };
+        let mut after = patch.apply(before)?;
+        let read_date = change.read_date.as_deref();
+        if read_date.is_some() && after.status != Status::Done {
+            return Err(Error::Invalid("只有状态是“读过”时才能填写读过日期".into()));
+        }
+        if self.date_policy == DatePolicy::Comment
+            && let Some(before) = before.filter(|b| b.status != after.status)
+            && let Some(marked) = marked_at.and_then(|t| t.get(..10))
+        {
+            let read = read_date
+                .map(|d| format!("，读过于 {d}"))
+                .unwrap_or_default();
+            after.comment = format!(
+                "{} （{}于 {marked}{read}）",
+                after.comment,
+                before.status.label()
+            )
+            .trim()
+            .to_string();
+            check_comment_length(&after.comment)?;
+        }
+        Ok(Some(after))
+    }
+
+    /// 同一份清单重复执行时，认出此前已经写入的行：
+    /// 上次写入正是从清单里的版本出发，得到同样的结果，而且之后没再变过。
+    fn already_done(&self, change: &Change, state: Option<&EditState>) -> Result<bool> {
+        let Some(expected) = &change.expect_rev else {
+            return Ok(false);
+        };
+        let writes = self.store.writes(None, Some(&change.id))?;
+        let Some(last) = writes.first() else {
+            return Ok(false);
+        };
+        if last.before.as_ref().map(EditState::rev).as_ref() != Some(expected)
+            || !same(last.after.as_ref(), state)
+        {
+            return Ok(false);
+        }
+        let desired = self.desired(
+            change,
+            last.before.as_ref(),
+            last.marked_at_before.as_deref(),
+        )?;
+        Ok(same(desired.as_ref(), state))
+    }
+}
+
+fn same(a: Option<&EditState>, b: Option<&EditState>) -> bool {
+    a.map(EditState::rev) == b.map(EditState::rev)
+}
+
+fn new_row(change: &Change, before: Option<&Record>) -> Row {
+    Row {
+        id: change.id.clone(),
+        title: before.map_or(change.title.clone(), |r| r.title.clone()),
+        outcome: Outcome::Pending,
+        before: before.map(|r| r.state.clone()),
+        after: None,
+        read_date: change.read_date.clone(),
+        marked_at_before: before.and_then(|r| r.marked_at.clone()),
+        marked_at_after: None,
+        error: None,
+    }
+}

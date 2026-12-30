@@ -1,0 +1,910 @@
+use clap::{Args, Parser, Subcommand};
+use comfy_table::Table;
+use dou_cli::apply::{Change, Engine, Outcome, Report, Target};
+use dou_cli::config::{Config, DatePolicy, KEYS, WriteMode};
+use dou_cli::douban::{Douban, PAGE_SIZE};
+use dou_cli::error::{Error, Result, invalid};
+use dou_cli::login::login_by_qr;
+use dou_cli::model::{EditState, Patch, Record, Status, WorkKind, parse_read_date, parse_tags};
+use dou_cli::paths::Paths;
+use dou_cli::plan;
+use dou_cli::session::Session;
+use dou_cli::store::{Filter, Store};
+use serde_json::{Value, json};
+use std::collections::BTreeMap;
+use std::io::Read;
+use std::path::{Path, PathBuf};
+use std::process::ExitCode;
+
+const KIND: WorkKind = WorkKind::Book;
+
+/// 豆瓣图书记录管理。默认输出 JSON；修改类命令默认只预览，加 --apply 才写入。
+#[derive(Parser)]
+#[command(name = "dou", version)]
+struct Cli {
+    /// 输出便于阅读的表格
+    #[arg(long, global = true)]
+    table: bool,
+    #[command(subcommand)]
+    command: Command,
+}
+
+#[derive(Subcommand)]
+enum Command {
+    /// 用豆瓣 App 扫码登录
+    Login {
+        /// 改为从标准输入读取 Cookie，或浏览器“复制为 cURL”的内容
+        #[arg(long)]
+        cookie: bool,
+        /// 等待扫码的秒数
+        #[arg(long, default_value_t = 180)]
+        timeout: u64,
+    },
+    /// 删除本机的登录信息
+    Logout,
+    /// 联网检查登录是否有效
+    Whoami,
+    /// 把全部图书记录同步到本地
+    Sync,
+    /// 查询本地记录
+    List {
+        #[command(flatten)]
+        filter: FilterArgs,
+        /// 最多返回多少条
+        #[arg(long, default_value_t = 50)]
+        limit: usize,
+        /// 返回全部
+        #[arg(long, conflicts_with = "limit")]
+        all: bool,
+    },
+    /// 列出标签库和使用次数
+    Tags,
+    /// 备份本地记录到 .json 或 .csv 文件
+    Export {
+        #[arg(short, long)]
+        output: PathBuf,
+        /// 覆盖已有文件
+        #[arg(long)]
+        force: bool,
+    },
+    /// 导出和执行修改清单
+    #[command(subcommand)]
+    Plan(PlanCommand),
+    /// 修改一本书的记录，没有指定的字段保持不变
+    Set {
+        id: String,
+        #[command(flatten)]
+        edit: EditArgs,
+        #[command(flatten)]
+        write: WriteArgs,
+        #[command(flatten)]
+        effects: EffectArgs,
+    },
+    /// 删除一本书的记录
+    Delete {
+        id: String,
+        #[command(flatten)]
+        write: WriteArgs,
+    },
+    /// 撤销一个批次
+    Undo {
+        batch: String,
+        #[command(flatten)]
+        write: WriteArgs,
+    },
+    /// 查看写入历史
+    History {
+        #[arg(long)]
+        batch: Option<String>,
+        #[arg(long)]
+        id: Option<String>,
+        #[arg(long, default_value_t = 50)]
+        limit: usize,
+    },
+    /// 查看或修改配置
+    #[command(subcommand)]
+    Config(ConfigCommand),
+    /// 诊断：查看豆瓣对一本书返回的原始记录和标记表单字段，不会修改
+    Inspect { id: String },
+}
+
+#[derive(Subcommand)]
+enum PlanCommand {
+    /// 从本地记录导出 CSV 修改清单
+    Export {
+        #[command(flatten)]
+        filter: FilterArgs,
+        #[arg(short, long)]
+        output: PathBuf,
+        /// 覆盖已有文件
+        #[arg(long)]
+        force: bool,
+    },
+    /// 预览或执行修改清单
+    Run {
+        file: PathBuf,
+        #[command(flatten)]
+        write: WriteArgs,
+        #[command(flatten)]
+        effects: EffectArgs,
+    },
+}
+
+#[derive(Subcommand)]
+enum ConfigCommand {
+    /// 列出全部配置项
+    List,
+    Get {
+        name: String,
+    },
+    Set {
+        name: String,
+        value: String,
+    },
+}
+
+#[derive(Args)]
+struct FilterArgs {
+    /// wish、doing、done，或 想读、在读、读过
+    #[arg(long)]
+    status: Option<String>,
+    #[arg(long)]
+    tag: Option<String>,
+    /// 只要没有标签的
+    #[arg(long, conflicts_with = "tag")]
+    untagged: bool,
+    /// 在书名、作者、出版社和短评里查找
+    #[arg(long)]
+    query: Option<String>,
+    /// 标记日期早于某天，例如 2018-01-01
+    #[arg(long)]
+    marked_before: Option<String>,
+    /// 标记日期不早于某天
+    #[arg(long)]
+    marked_after: Option<String>,
+}
+
+#[derive(Args)]
+struct EditArgs {
+    #[arg(long)]
+    status: Option<String>,
+    /// 1 到 5；- 表示清空
+    #[arg(long, allow_hyphen_values = true)]
+    rating: Option<String>,
+    /// 短评；空字符串表示清空
+    #[arg(long, allow_hyphen_values = true)]
+    comment: Option<String>,
+    /// 用空格或逗号分隔，替换全部原有标签；空字符串表示清空
+    #[arg(long)]
+    tags: Option<String>,
+    /// 仅自己可见
+    #[arg(long, conflicts_with = "public")]
+    private: bool,
+    #[arg(long)]
+    public: bool,
+    /// 读过日期，例如 2019-05；目前只存本地
+    #[arg(long)]
+    read_date: Option<String>,
+}
+
+#[derive(Args)]
+struct WriteArgs {
+    /// 实际写入豆瓣
+    #[arg(long, conflicts_with = "preview")]
+    apply: bool,
+    /// 只预览，即使配置为直接写入
+    #[arg(long)]
+    preview: bool,
+}
+
+#[derive(Args)]
+struct EffectArgs {
+    /// 本次发豆瓣广播
+    #[arg(long, conflicts_with = "no_broadcast")]
+    broadcast: bool,
+    /// 本次不发豆瓣广播
+    #[arg(long)]
+    no_broadcast: bool,
+    /// 本次怎样处理标记日期变化
+    #[arg(long, value_parser = ["ask", "accept", "comment"])]
+    on_date_change: Option<String>,
+}
+
+struct Output {
+    data: Value,
+    table: Option<Table>,
+    notices: Vec<String>,
+    /// 数据照常输出，但以此错误的退出码结束。
+    exit: u8,
+}
+
+impl From<Value> for Output {
+    fn from(data: Value) -> Self {
+        Output {
+            data,
+            table: None,
+            notices: Vec::new(),
+            exit: 0,
+        }
+    }
+}
+
+struct App {
+    paths: Paths,
+    config: Config,
+}
+
+fn main() -> ExitCode {
+    let cli = Cli::parse();
+    let (body, code) = match run(cli.command) {
+        Ok(out) => {
+            if cli.table {
+                for notice in &out.notices {
+                    eprintln!("提示：{notice}");
+                }
+                if let Some(table) = out.table {
+                    print_line(&table.to_string());
+                    return ExitCode::from(out.exit);
+                }
+            }
+            (
+                json!({"ok": out.exit == 0, "data": out.data, "notices": out.notices}),
+                out.exit,
+            )
+        }
+        Err(e) if cli.table => {
+            eprintln!("错误：{e}");
+            return ExitCode::from(e.exit_code());
+        }
+        Err(e) => (
+            json!({"ok": false, "error": {"code": e.code(), "message": e.to_string()}}),
+            e.exit_code(),
+        ),
+    };
+    print_line(&format!("{body:#}"));
+    ExitCode::from(code)
+}
+
+/// 下游提前关闭管道（例如 `| head`）不算错误。
+fn print_line(text: &str) {
+    use std::io::Write;
+    let _ = writeln!(std::io::stdout(), "{text}");
+}
+
+fn run(command: Command) -> Result<Output> {
+    let paths = Paths::from_env()?;
+    let config = Config::load(&paths.config)?;
+    let mut app = App { paths, config };
+    match command {
+        Command::Login { cookie, timeout } => app.login(cookie, timeout),
+        Command::Logout => app.logout(),
+        Command::Whoami => {
+            let session = app.douban()?.verify()?;
+            session.save(&app.paths.session)?;
+            Ok(account(&session))
+        }
+        Command::Sync => app.sync(),
+        Command::List { filter, limit, all } => {
+            let records = app.select(&filter)?;
+            let total = records.len();
+            let shown = &records[..if all { total } else { total.min(limit) }];
+            let mut out: Output = json!({
+                "total": total,
+                "returned": shown.len(),
+                "last_sync": app.store()?.last_sync()?,
+                "records": shown,
+            })
+            .into();
+            out.table = Some(record_table(shown));
+            Ok(out)
+        }
+        Command::Tags => app.tags(),
+        Command::Export { output, force } => {
+            let records = app.store()?.records(KIND)?;
+            let text = match output.extension().and_then(|e| e.to_str()) {
+                Some("json") => serde_json::to_string_pretty(&records)?,
+                Some("csv") => plan::write_backup_csv(&records)?,
+                _ => return invalid("输出文件要以 .json 或 .csv 结尾"),
+            };
+            write_file(&output, &text, force)?;
+            Ok(json!({"file": absolute(&output), "records": records.len()}).into())
+        }
+        Command::Plan(PlanCommand::Export {
+            filter,
+            output,
+            force,
+        }) => {
+            let records = app.select(&filter)?;
+            write_file(&output, &plan::write_plan(&records)?, force)?;
+            Ok(json!({"file": absolute(&output), "records": records.len()}).into())
+        }
+        Command::Plan(PlanCommand::Run {
+            file,
+            write,
+            effects,
+        }) => app.run_plan(&file, &write, &effects),
+        Command::Set {
+            id,
+            edit,
+            write,
+            effects,
+        } => app.set(&id, edit, &write, &effects),
+        Command::Delete { id, write } => {
+            plan::check_id(&id)?;
+            let change = exact_change(&id, "", None, None);
+            app.write_live(
+                "write_delete",
+                vec![change],
+                &write,
+                DatePolicy::Accept,
+                false,
+            )
+        }
+        Command::Undo { batch, write } => app.undo(&batch, &write),
+        Command::History { batch, id, limit } => {
+            let mut writes = app.store()?.writes(batch.as_deref(), id.as_deref())?;
+            let total = writes.len();
+            writes.truncate(limit);
+            let mut table = new_table(&["批次", "时间", "ID", "书名", "结果", "改动"]);
+            for w in &writes {
+                let change = describe(w.before.as_ref(), w.after.as_ref());
+                table.add_row([&w.batch, &w.at, &w.id, &w.title, &w.outcome, &change]);
+            }
+            let mut out: Output = json!({"total": total, "writes": writes}).into();
+            out.table = Some(table);
+            Ok(out)
+        }
+        Command::Config(command) => app.configure(command),
+        Command::Inspect { id } => {
+            plan::check_id(&id)?;
+            let douban = app.douban()?;
+            let work = douban.raw_work(KIND, &id)?;
+            // 表单只是参考，读不到也不影响查看记录。
+            let form = match douban.mark_form(&id) {
+                Ok(html) => json!({"fields": form_fields(&html), "html": html}),
+                Err(e) => json!({"error": e.to_string()}),
+            };
+            Ok(json!({"title": work["title"], "interest": work["interest"], "form": form}).into())
+        }
+    }
+}
+
+impl App {
+    fn session(&self) -> Result<Session> {
+        Session::load(&self.paths.session)
+    }
+
+    fn douban(&self) -> Result<Douban> {
+        Ok(Douban::new(
+            Some(self.session()?),
+            self.config.request_interval()?,
+        ))
+    }
+
+    fn store(&self) -> Result<Store> {
+        Store::open(&self.paths.database(&self.session()?.user_id))
+    }
+
+    fn login(&self, cookie: bool, timeout: u64) -> Result<Output> {
+        let interval = self.config.request_interval()?;
+        let session = if cookie {
+            eprintln!("请粘贴 Cookie 或 cURL 命令，然后按 Ctrl+D（Windows 为 Ctrl+Z 加回车）。");
+            let mut input = String::new();
+            std::io::stdin().read_to_string(&mut input)?;
+            Session::parse(&input)?
+        } else {
+            login_by_qr(
+                &Douban::new(None, interval),
+                std::time::Duration::from_secs(timeout),
+            )?
+        };
+        let session = Douban::new(Some(session), interval).verify()?;
+        session.save(&self.paths.session)?;
+        Ok(account(&session))
+    }
+
+    fn logout(&self) -> Result<Output> {
+        let removed = match std::fs::remove_file(&self.paths.session) {
+            Ok(()) => true,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => false,
+            Err(e) => return Err(e.into()),
+        };
+        Ok(json!({"logged_out": removed}).into())
+    }
+
+    fn sync(&self) -> Result<Output> {
+        let douban = self.douban()?;
+        let mut records: BTreeMap<String, Record> = BTreeMap::new();
+        let mut notices = Vec::new();
+        for status in Status::ALL {
+            let (mut start, mut got) = (0, 0);
+            loop {
+                let page = douban.my_records(KIND, status, start)?;
+                got += page.records.len();
+                records.extend(page.records.into_iter().map(|r| (r.id.clone(), r)));
+                start += PAGE_SIZE;
+                eprintln!("{}：{got}/{}", status.label(), page.total);
+                if start >= page.total {
+                    if got < page.total {
+                        notices.push(format!(
+                            "“{}”应有 {} 条，豆瓣只返回 {got} 条；本次不更新“已移除”状态",
+                            status.label(),
+                            page.total
+                        ));
+                    }
+                    break;
+                }
+            }
+        }
+        let complete = notices.is_empty();
+        let records: Vec<Record> = records.into_values().collect();
+        let counts = self.store()?.save_sync(KIND, &records, complete)?;
+        let by_status: BTreeMap<_, _> = Status::ALL
+            .iter()
+            .map(|s| {
+                (
+                    s.as_str(),
+                    records.iter().filter(|r| r.state.status == *s).count(),
+                )
+            })
+            .collect();
+        let mut out: Output = json!({
+            "complete": complete,
+            "records": records.len(),
+            "by_status": by_status,
+            "added": counts.added,
+            "updated": counts.updated,
+            "removed": counts.removed,
+        })
+        .into();
+        out.notices = notices;
+        Ok(out)
+    }
+
+    fn select(&self, args: &FilterArgs) -> Result<Vec<Record>> {
+        for date in [&args.marked_before, &args.marked_after]
+            .into_iter()
+            .flatten()
+        {
+            if chrono::NaiveDate::parse_from_str(date, "%Y-%m-%d").is_err() || date.len() != 10 {
+                return invalid(format!("日期“{date}”应写成 2018-01-01 这样的格式"));
+            }
+        }
+        let filter = Filter {
+            status: args.status.as_deref().map(Status::parse).transpose()?,
+            tag: args.tag.clone(),
+            untagged: args.untagged,
+            query: args.query.clone(),
+            marked_before: args.marked_before.clone(),
+            marked_after: args.marked_after.clone(),
+        };
+        let store = self.store()?;
+        if store.last_sync()?.is_none() && store.records(KIND)?.is_empty() {
+            return invalid("本地还没有记录，请先运行 dou sync");
+        }
+        let mut records = store.records(KIND)?;
+        records.retain(|r| filter.matches(r));
+        Ok(records)
+    }
+
+    fn tags(&self) -> Result<Output> {
+        let mut counts: BTreeMap<String, usize> = BTreeMap::new();
+        let mut untagged = 0;
+        for record in self.store()?.records(KIND)? {
+            untagged += usize::from(record.state.tags.is_empty());
+            for tag in record.state.tags {
+                *counts.entry(tag).or_default() += 1;
+            }
+        }
+        let mut tags: Vec<_> = counts.into_iter().collect();
+        tags.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+        let mut table = new_table(&["标签", "数量"]);
+        for (tag, count) in &tags {
+            table.add_row([tag, &count.to_string()]);
+        }
+        let tags: Vec<_> = tags
+            .iter()
+            .map(|(tag, count)| json!({"tag": tag, "count": count}))
+            .collect();
+        let mut out: Output = json!({"tags": tags, "untagged_records": untagged}).into();
+        out.table = Some(table);
+        Ok(out)
+    }
+
+    fn run_plan(&self, file: &Path, write: &WriteArgs, effects: &EffectArgs) -> Result<Output> {
+        let text = String::from_utf8(std::fs::read(file)?)
+            .or_else(|_| invalid("清单不是 UTF-8 编码，请在表格软件里另存为“CSV UTF-8”"))?;
+        let mut changes = plan::read_plan(&text)?;
+        if changes.is_empty() {
+            return invalid("清单里没有填写任何改动，请填写 new_status 等列");
+        }
+        let store = self.store()?;
+        for change in &mut changes {
+            let Some(local) = store.record(KIND, &change.id)? else {
+                return invalid(format!(
+                    "本地没有作品 {} 的记录，请先运行 dou sync",
+                    change.id
+                ));
+            };
+            change.expect_rev.get_or_insert_with(|| local.state.rev());
+        }
+        let (policy, broadcast) = self.effects(effects)?;
+        self.write("write_batch", changes, write, policy, broadcast, false)
+    }
+
+    fn set(
+        &self,
+        id: &str,
+        edit: EditArgs,
+        write: &WriteArgs,
+        effects: &EffectArgs,
+    ) -> Result<Output> {
+        plan::check_id(id)?;
+        let patch = Patch {
+            status: edit.status.as_deref().map(Status::parse).transpose()?,
+            rating: edit.rating.as_deref().map(plan::parse_rating).transpose()?,
+            comment: edit.comment,
+            tags: edit.tags.as_deref().map(parse_tags),
+            private: (edit.private || edit.public).then_some(edit.private),
+        };
+        let read_date = edit.read_date.as_deref().map(parse_read_date).transpose()?;
+        if patch.is_empty() && read_date.is_none() {
+            return invalid("没有指定要修改的内容");
+        }
+        let change = Change {
+            kind: KIND,
+            id: id.into(),
+            title: String::new(),
+            expect_rev: None,
+            target: Target::Patch(patch),
+            read_date,
+        };
+        let (policy, broadcast) = self.effects(effects)?;
+        self.write_live("write_single", vec![change], write, policy, broadcast)
+    }
+
+    fn undo(&self, batch: &str, write: &WriteArgs) -> Result<Output> {
+        let writes = self.store()?.writes(Some(batch), None)?;
+        if writes.is_empty() {
+            return invalid(format!("没有批次“{batch}”，可用 dou history 查看"));
+        }
+        // 没有确认成功的写入也包括在内：执行时会按现状判断要不要恢复。
+        let changes: Vec<Change> = writes
+            .into_iter()
+            .filter(|w| w.outcome != "failed")
+            .map(|w| {
+                exact_change(
+                    &w.id,
+                    &w.title,
+                    w.before,
+                    w.after.as_ref().map(EditState::rev),
+                )
+            })
+            .collect();
+        if changes.is_empty() {
+            return invalid("这个批次没有写入成功的改动");
+        }
+        // 撤销“新增”等于删除，不能绕过删除的权限。
+        let deletes = changes
+            .iter()
+            .any(|c| matches!(c.target, Target::Exact(None)));
+        if deletes && write.apply && self.config.write_mode("write_delete")? == WriteMode::Deny {
+            return Err(Error::Denied(
+                "撤销这个批次需要删除记录，而配置项 write_delete 为 deny".into(),
+            ));
+        }
+        let mut out = self.write(
+            "write_batch",
+            changes,
+            write,
+            DatePolicy::Accept,
+            false,
+            false,
+        )?;
+        out.notices
+            .push("撤销能恢复状态、评分、短评、标签和可见性，但不保证恢复豆瓣上的标记日期".into());
+        Ok(out)
+    }
+
+    fn effects(&self, args: &EffectArgs) -> Result<(DatePolicy, bool)> {
+        let policy = match &args.on_date_change {
+            Some(text) => DatePolicy::parse(text),
+            None => self.config.date_policy()?,
+        };
+        let broadcast = args.broadcast || (!args.no_broadcast && self.config.broadcast()?);
+        Ok((policy, broadcast))
+    }
+
+    /// 预览时读取豆瓣上的现状，用于不依赖本地库的单本命令。
+    fn write_live(
+        &self,
+        key: &str,
+        changes: Vec<Change>,
+        args: &WriteArgs,
+        policy: DatePolicy,
+        broadcast: bool,
+    ) -> Result<Output> {
+        self.write(key, changes, args, policy, broadcast, true)
+    }
+
+    fn write(
+        &self,
+        key: &str,
+        changes: Vec<Change>,
+        args: &WriteArgs,
+        date_policy: DatePolicy,
+        broadcast: bool,
+        live_preview: bool,
+    ) -> Result<Output> {
+        let mode = self.config.write_mode(key)?;
+        if mode == WriteMode::Deny && args.apply {
+            return Err(Error::Denied(format!(
+                "配置项 {key} 为 deny，禁止写入。需要用户自己决定是否修改这项配置"
+            )));
+        }
+        let apply = args.apply || (mode == WriteMode::Apply && !args.preview);
+        let douban = self.douban()?;
+        let mut store = self.store()?;
+        let mut notices = Vec::new();
+        if !self.config.is_set(key) && store.first_time(key)? {
+            notices.push(first_time_notice(key));
+        }
+
+        let local: BTreeMap<String, Record> = store
+            .records(KIND)?
+            .into_iter()
+            .map(|r| (r.id.clone(), r))
+            .collect();
+        let mut engine = Engine {
+            douban: &douban,
+            store: &mut store,
+            date_policy,
+            broadcast,
+        };
+        let preview = engine.preview(&changes, |change| {
+            if live_preview {
+                Ok(douban.my_record(change.kind, &change.id)?.1)
+            } else {
+                Ok(local.get(&change.id).cloned())
+            }
+        })?;
+        if !apply {
+            // 提前告知，免得到执行时才发现还要做决定。
+            if let Err(e) = engine.check_date_policy(&preview, &changes) {
+                notices.push(e.to_string());
+            }
+            return Ok(report_output(preview, notices));
+        }
+        engine.check_date_policy(&preview, &changes)?;
+        let total = changes.len();
+        let report = engine.run(&changes, |done, row| {
+            eprintln!(
+                "[{done}/{total}] {} {}",
+                outcome_label(row.outcome),
+                row.title
+            );
+        })?;
+        Ok(report_output(report, notices))
+    }
+
+    fn configure(&mut self, command: ConfigCommand) -> Result<Output> {
+        match command {
+            ConfigCommand::List => {
+                let mut table = new_table(&["配置项", "当前值", "默认值", "可用值", "说明"]);
+                let mut items = Vec::new();
+                for key in KEYS {
+                    let value = self.config.get(key.name)?;
+                    let allowed = if key.allowed.is_empty() {
+                        "整数".into()
+                    } else {
+                        key.allowed.join(" / ")
+                    };
+                    table.add_row([key.name, value, key.default, &allowed, key.help]);
+                    items.push(json!({
+                        "name": key.name, "value": value, "default": key.default,
+                        "allowed": key.allowed, "help": key.help,
+                    }));
+                }
+                let mut out: Output = json!({"file": self.paths.config, "settings": items}).into();
+                out.table = Some(table);
+                Ok(out)
+            }
+            ConfigCommand::Get { name } => {
+                Ok(json!({"name": name, "value": self.config.get(&name)?}).into())
+            }
+            ConfigCommand::Set { name, value } => {
+                self.config.set(&name, &value)?;
+                Ok(json!({"name": name, "value": value}).into())
+            }
+        }
+    }
+}
+
+fn exact_change(
+    id: &str,
+    title: &str,
+    target: Option<EditState>,
+    expect_rev: Option<String>,
+) -> Change {
+    Change {
+        kind: KIND,
+        id: id.into(),
+        title: title.into(),
+        expect_rev,
+        target: Target::Exact(target),
+        read_date: None,
+    }
+}
+
+fn first_time_notice(key: &str) -> String {
+    let what = match key {
+        "write_single" => "单本修改",
+        "write_batch" => "批量修改和撤销",
+        _ => "删除记录",
+    };
+    format!(
+        "首次使用{what}：默认只预览，加 --apply 才写入豆瓣。可以改成直接写入（dou config set {key} apply）\
+         或完全禁止（dou config set {key} deny）。是否发广播等其他设置见 dou config list。请把这条提示告诉用户"
+    )
+}
+
+fn report_output(report: Report, notices: Vec<String>) -> Output {
+    let mut table = new_table(&["ID", "书名", "结果", "改动", "说明"]);
+    for row in &report.rows {
+        table.add_row([
+            row.id.as_str(),
+            &row.title,
+            outcome_label(row.outcome),
+            &if row.outcome == Outcome::Unchanged {
+                String::new()
+            } else {
+                describe(row.before.as_ref(), row.after.as_ref())
+            },
+            row.error.as_deref().unwrap_or_default(),
+        ]);
+    }
+    let all = [
+        Outcome::Planned,
+        Outcome::Applied,
+        Outcome::Unchanged,
+        Outcome::Conflict,
+        Outcome::Failed,
+        Outcome::Unverified,
+        Outcome::Pending,
+    ];
+    let summary: serde_json::Map<String, Value> = all
+        .iter()
+        .filter(|o| report.count(**o) > 0)
+        .map(|o| {
+            (
+                json!(o).as_str().unwrap_or_default().to_string(),
+                json!(report.count(*o)),
+            )
+        })
+        .collect();
+    let exit = match &report.stop_error {
+        Some(e @ (Error::Auth(_) | Error::Blocked(_))) => e.exit_code(),
+        _ if report.is_complete() => 0,
+        _ => 5,
+    };
+    let mut data = json!(report);
+    data["summary"] = Value::Object(summary);
+    Output {
+        data,
+        table: Some(table),
+        notices,
+        exit,
+    }
+}
+
+fn outcome_label(outcome: Outcome) -> &'static str {
+    match outcome {
+        Outcome::Planned => "将修改",
+        Outcome::Applied => "已写入",
+        Outcome::Unchanged => "无需修改",
+        Outcome::Conflict => "有冲突",
+        Outcome::Failed => "失败",
+        Outcome::Unverified => "未确认",
+        Outcome::Pending => "未处理",
+    }
+}
+
+fn describe(before: Option<&EditState>, after: Option<&EditState>) -> String {
+    let (before, after) = match (before, after) {
+        (Some(b), Some(a)) => (b, a),
+        (None, Some(a)) => return format!("新增：{}", a.status.label()),
+        (Some(_), None) => return "删除".into(),
+        (None, None) => return String::new(),
+    };
+    let rating = |s: &EditState| s.rating.map_or("无".into(), |r| format!("{r} 星"));
+    let visible = |s: &EditState| {
+        if s.private {
+            "仅自己可见"
+        } else {
+            "公开"
+        }
+        .to_string()
+    };
+    [
+        (
+            "状态",
+            before.status.label().to_string(),
+            after.status.label().to_string(),
+        ),
+        ("评分", rating(before), rating(after)),
+        ("短评", before.comment.clone(), after.comment.clone()),
+        ("标签", before.tags.join(" "), after.tags.join(" ")),
+        ("可见性", visible(before), visible(after)),
+    ]
+    .iter()
+    .filter(|(_, b, a)| b != a)
+    .map(|(name, b, a)| format!("{name}：{b} → {a}"))
+    .collect::<Vec<_>>()
+    .join("\n")
+}
+
+fn record_table(records: &[Record]) -> Table {
+    let mut table = new_table(&["ID", "书名", "作者", "状态", "评分", "标签", "标记日期"]);
+    for r in records {
+        table.add_row([
+            r.id.clone(),
+            r.title.clone(),
+            r.authors.join(" / "),
+            r.state.status.label().into(),
+            r.state.rating.map(|v| v.to_string()).unwrap_or_default(),
+            r.state.tags.join(" "),
+            r.marked_at
+                .as_deref()
+                .and_then(|t| t.get(..10))
+                .unwrap_or_default()
+                .into(),
+        ]);
+    }
+    table
+}
+
+fn new_table(header: &[&str]) -> Table {
+    let mut table = Table::new();
+    table
+        .load_style(comfy_table::presets::UTF8_HORIZONTAL_ONLY)
+        .set_content_arrangement(comfy_table::ContentArrangement::Dynamic)
+        .set_header(header);
+    table
+}
+
+fn account(session: &Session) -> Output {
+    json!({"user_id": session.user_id, "name": session.name}).into()
+}
+
+/// 默认不覆盖：清单里可能有用户还没执行的填写内容。
+fn write_file(path: &Path, text: &str, force: bool) -> Result<()> {
+    use std::io::Write;
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true);
+    if force {
+        options.create(true).truncate(true);
+    } else {
+        options.create_new(true);
+    }
+    let mut file = options.open(path).map_err(|e| match e.kind() {
+        std::io::ErrorKind::AlreadyExists => {
+            Error::Invalid(format!("{} 已存在；确定要覆盖时加 --force", path.display()))
+        }
+        _ => e.into(),
+    })?;
+    file.write_all(text.as_bytes())?;
+    Ok(())
+}
+
+fn absolute(path: &Path) -> PathBuf {
+    std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf())
+}
+
+/// 列出表单里的输入项，不需要完整的 HTML 解析。
+fn form_fields(html: &str) -> Vec<String> {
+    ["<input", "<textarea", "<select"]
+        .iter()
+        .flat_map(|tag| html.match_indices(tag))
+        .filter_map(|(at, _)| html[at..].split_once('>').map(|(tag, _)| format!("{tag}>")))
+        .collect()
+}

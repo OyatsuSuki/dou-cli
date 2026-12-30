@@ -1,0 +1,61 @@
+# 图书记录整理：设计
+
+## 目标
+
+把“想读”里其实已读完的书批量改为“读过”，原有标签保留，并可逐本填写短评、评分、标签和读过日期。术语见 [GLOSSARY.md](../../../GLOSSARY.md)。
+
+首版不包含：影视、音乐、游戏等作品，作品查询，社区内容，MCP。
+
+## 流程
+
+1. `dou login`：豆瓣 App 扫码。备用：`dou login --cookie` 从标准输入读取。不读取浏览器数据。
+2. `dou sync`：把全部图书记录拉到本地 SQLite。三种状态全部取完才更新“已在豆瓣移除”的标记，不删除本地旧数据。
+3. `dou plan export -o books.csv --status wish`：导出修改清单。
+4. 人或 agent 填写 `new_*` 列。
+5. `dou plan run books.csv`：预览；加 `--apply` 写入。
+
+## 修改清单
+
+只读列：`id,title,authors,press,pubdate,marked_at,status,rating,comment,tags,rev`。
+可填列：`new_status,new_rating,new_comment,new_tags,read_date`。
+
+- 可填列为空表示不改，`-` 表示清空（评分、短评、标签可清空）。
+- `rev` 是导出时的版本标记。豆瓣上的记录之后又变过，该行报 `conflict`，不写入。
+- 只有 `id` 是必需列，agent 可以生成只含所需列的 CSV。缺 `rev` 时用本地库的版本标记。
+
+## 写入规则
+
+- 每一行：读取现状 → 比较 → 先记日志 → 提交一次 → 读回核对。未指定的字段保留原值。
+- 只在原记录上修改，绝不先删除再标记，以免丢失豆瓣上的历史。
+- 遇到限流、验证码、登录失效、网络错误或读回不一致，立即停下，其余行为 `pending`。再次执行同一清单会跳过已完成的行。
+- 每次写入都记入批次，`dou undo <批次>` 恢复旧值。豆瓣上的标记日期不保证能恢复。
+
+## 权限与配置
+
+| 配置项 | 取值 | 默认 |
+|---|---|---|
+| `write_single` | `deny` / `preview` / `apply` | `preview` |
+| `write_batch` | 同上，也管 `undo` | `preview` |
+| `write_delete` | 同上 | `preview` |
+| `broadcast` | `true` / `false` | `false` |
+| `on_date_change` | `ask` / `accept` / `comment` | `ask` |
+| `request_interval_ms` | 毫秒 | `1000` |
+
+- `deny` 时加 `--apply` 也不写入。
+- 每类写入命令首次运行时，输出的 `notices` 说明对应配置项。
+
+## 标记日期
+
+改变状态后，豆瓣上的标记日期是否改变、能否指定，尚未证实。因此：
+
+- `ask`：遇到会改变已有记录状态的写入时，在写任何一本之前停下，返回 `date_decision_required` 和可选项。
+- `accept`：接受豆瓣给出的日期；原标记日期留在本地的批次日志里。
+- `comment`：把原标记日期附在短评末尾。
+- `--on-date-change` 可只对本次生效，用于拿一本书试验。
+- 读过日期目前只存本地。证实豆瓣支持指定日期后，再随写入提交；没填时用当天。
+
+## 输出
+
+标准输出始终是一个 JSON 对象：`{"ok":true,"data":…,"notices":[…]}` 或 `{"ok":false,"error":{"code","message"}}`。`--table` 供人阅读。进度和二维码走标准错误。
+
+退出码：0 成功，1 一般错误，2 参数错误，3 需要登录，4 被限流或要求验证，5 批次未全部完成，6 需要用户决定或被配置禁止。
