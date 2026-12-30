@@ -237,6 +237,9 @@ pub enum What {
     /// 长篇评论（人、作品）
     #[value(name = "评论", alias = "reviews")]
     Reviews,
+    /// 读书笔记（人、图书）
+    #[value(name = "笔记", alias = "annotations")]
+    Annotations,
     /// 广播，不含标记（人）
     #[value(name = "广播", alias = "statuses")]
     Statuses,

@@ -19,6 +19,10 @@ const NOTE_PAGE: usize = 20;
 const USER_PAGE: usize = 20;
 /// 网页上一页日记的篇数。
 const USER_NOTES_PAGE: usize = 10;
+/// 网页上一页个人读书笔记按书分组的本数。
+const USER_ANNOTATIONS_PAGE: usize = 5;
+/// 网页上一页图书笔记的篇数。
+const BOOK_ANNOTATION_PAGE: usize = 10;
 const REVIEW_PAGE: usize = 20;
 /// 要得再多，豆瓣一次也只给这么多。
 const COMMENT_PAGE: usize = 50;
@@ -149,6 +153,46 @@ impl Douban {
         let start = page * USER_PAGE;
         let path = format!("user/{user}/reviews?start={start}&count={USER_PAGE}");
         listing(&self.api(&path, None)?, "reviews", start + USER_PAGE)
+    }
+
+    /// 某人的读书笔记，按书分组展示在网页上，每页 5 本书。页面不含发表时间与赞数。
+    pub fn user_annotations(&self, user: &Author, page: usize) -> Result<Batch> {
+        let start = page * USER_ANNOTATIONS_PAGE;
+        let path = format!("people/{}/annotation/?start={start}", user.id);
+        let html = self.web_page(self.hosts.of_kind(WorkKind::Book), &path)?;
+        let heading = plain(between(&html, "<h1>", "</h1>").unwrap_or_default());
+        let total = heading
+            .rsplit_once('(')
+            .and_then(|(_, n)| n.trim_end_matches(')').parse().ok());
+        let mut items = Vec::new();
+        for book in html.split("class=\"annotations-item\"").skip(1) {
+            items.extend(parse_user_annotations(book, user));
+        }
+        Ok(Batch {
+            items,
+            more: next_start(&html, start).is_some(),
+            total,
+        })
+    }
+
+    /// 一本图书的读书笔记，按有用程度排列。
+    pub fn book_annotations(&self, id: &str, page: usize) -> Result<Batch> {
+        let start = page * BOOK_ANNOTATION_PAGE;
+        let path = format!("subject/{id}/annotation?sort=rank&start={start}");
+        let html = self.web_page(self.hosts.of_kind(WorkKind::Book), &path)?;
+        let heading = plain(between(&html, "<h1>", "</h1>").unwrap_or_default());
+        let work = heading.rsplit_once('的').map_or("", |(work, _)| work);
+        let total = heading
+            .rsplit_once('(')
+            .and_then(|(_, n)| n.trim_end_matches(')').parse().ok());
+        let notes = html.split("<li class=\"ctsh").skip(1);
+        Ok(Batch {
+            items: notes
+                .filter_map(|item| parse_book_annotation(item, work))
+                .collect(),
+            more: next_start(&html, start).is_some(),
+            total,
+        })
     }
 
     /// 某人的广播，新的在前。不含“想读”“看过”这类标记。
@@ -499,6 +543,63 @@ fn parse_note_item(html: &str, author: &Author) -> Option<Post> {
     Some(post)
 }
 
+/// 某人读书笔记页面上一本书下的全部笔记。
+fn parse_user_annotations(html: &str, author: &Author) -> Vec<Post> {
+    let h3 = between(html, "<h3>", "</h3>").unwrap_or_default();
+    let book = between(h3, "title=\"", "\"")
+        .map(unescape)
+        .unwrap_or_else(|| {
+            let text = plain(h3);
+            text.rsplit_once('(')
+                .map_or(text.as_str(), |(name, _)| name.trim())
+                .into()
+        });
+    html.split("<li class=\"item")
+        .skip(1)
+        .filter_map(|item| {
+            let heading = between(item, "<h5>", "</h5>")?;
+            let url = unescape(between(heading, "href=\"", "\"")?);
+            let mut post = Post::new(&url)?;
+            post.kind = PostKind::Annotation;
+            post.title = plain(heading);
+            post.author = author.clone();
+            post.about = book.clone();
+            post.excerpt =
+                plain(between(item, "class=\"abstract\">", "</div>").unwrap_or_default());
+            Some(post)
+        })
+        .collect()
+}
+
+/// 图书笔记列表里的一篇。
+fn parse_book_annotation(html: &str, work: &str) -> Option<Post> {
+    let nlst = between(html, "class=\"nlst\"", "</h3>")?;
+    let link_part = nlst.rsplit_once("</div>").map_or(nlst, |(_, rest)| rest);
+    let url = unescape(between(link_part, "href=\"", "\"")?);
+    let mut post = Post::new(&url)?;
+    post.kind = PostKind::Annotation;
+    post.title = plain(link_part);
+    post.about = work.into();
+    let user = between(html, "<p class=\"user\">", "</p>").unwrap_or_default();
+    let uid = user
+        .split_once("/people/")
+        .map_or("", |(_, rest)| rest.split('/').next().unwrap_or_default());
+    let name = between(user, "title=\"", "\"")
+        .map(unescape)
+        .unwrap_or_else(|| plain(between(user, "<a ", "</a>").unwrap_or_default()));
+    post.author = Author {
+        id: uid.into(),
+        name,
+    };
+    let short = between(html, "class=\"short\">", "<p class=\"pl\">").unwrap_or_default();
+    post.excerpt = plain(between(short, "<span>", "</span>").unwrap_or_default());
+    post.replies = number_before(&plain(short), "回应");
+    let pl = between(html, "<p class=\"pl\">", "</p>").unwrap_or_default();
+    post.created_at = plain(between(pl, "<span>", "</span>").unwrap_or_default());
+    post.likes = number_before(&plain(pl), "人喜欢");
+    Some(post)
+}
+
 /// 作品评论列表里的一篇。
 fn parse_review(html: &str, work: &str) -> Option<Post> {
     let heading = between(html, "<h2>", "</h2>")?;
@@ -727,5 +828,66 @@ mod tests {
         assert_eq!(user_id("123").unwrap(), "123");
         assert!(user_id("https://www.douban.com/note/1/").is_err());
         assert!(user_id("某 人").is_err());
+    }
+
+    #[test]
+    fn annotations_are_read_from_user_and_book_pages() {
+        let author = Author {
+            id: "42".into(),
+            name: "测试".into(),
+        };
+        let block = r#"><div class="annotations-context">
+            <h3><a href="https://book.douban.com/people/42/annotation/100/" title="Kant&#39;s Deduction">Kant&#39;s Deduction (2)</a></h3>
+            <ul class="rnotes">
+              <li class="item "><h5><a href="https://www.douban.com/topic/501/?_spm_id=QUJD">新式笔记</a></h5>
+                <div class="reading-note"><div class="abstract">新式摘要</div></div></li>
+              <li class="item more"><h5><a href="https://book.douban.com/annotation/502/">旧式笔记</a></h5>
+                <div class="reading-note"><div class="abstract">旧式摘要</div></div></li>
+            </ul></div></div>"#;
+        let notes = parse_user_annotations(block, &author);
+        assert_eq!(notes.len(), 2);
+        assert_eq!(notes[0].kind, PostKind::Annotation);
+        assert_eq!(
+            (
+                notes[0].id.as_str(),
+                notes[0].title.as_str(),
+                notes[0].about.as_str()
+            ),
+            ("501", "新式笔记", "Kant's Deduction")
+        );
+        assert_eq!(
+            notes[0].url,
+            "https://www.douban.com/topic/501/?_spm_id=QUJD"
+        );
+        assert_eq!(
+            (notes[1].id.as_str(), notes[1].excerpt.as_str()),
+            ("502", "旧式摘要")
+        );
+
+        let item = r#" clearfix" data-cid="146365023">
+            <div class="con"><div class="nlst"><h3>
+              <div class="note-toggle rr"><a href="https://book.douban.com/annotation/146365023/" class="note-unfolder">展开</a></div>
+              <a href="https://book.douban.com/annotation/146365023/">术语解释</a></h3></div>
+            <div class="clst"><p class="user"><a href="https://www.douban.com/people/77/" title="读者甲">读者甲</a></p>
+            <div class="reading-note"><div class="short">
+              <div class="ll"><a href="x"><img src="y"></a></div>
+              <span>摘录与批注</span>&nbsp;&nbsp;<a href="x">(<span>8回应</span>)</a>
+              <p class="pl"><span>2025-09-27 12:27:30</span>&nbsp;&nbsp;<span>12人喜欢</span></p>
+            </div></div></div></div></li>"#;
+        let post = parse_book_annotation(item, "某书").unwrap();
+        assert_eq!(post.kind, PostKind::Annotation);
+        assert_eq!(
+            (post.id.as_str(), post.title.as_str(), post.about.as_str()),
+            ("146365023", "术语解释", "某书")
+        );
+        assert_eq!(
+            (post.author.id.as_str(), post.author.name.as_str()),
+            ("77", "读者甲")
+        );
+        assert_eq!(
+            (post.excerpt.as_str(), post.created_at.as_str()),
+            ("摘录与批注", "2025-09-27 12:27:30")
+        );
+        assert_eq!((post.replies, post.likes), (8, 12));
     }
 }

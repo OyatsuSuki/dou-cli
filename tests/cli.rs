@@ -1077,6 +1077,28 @@ fn respond_community(
         });
         return html(items.collect());
     }
+    if let ["", "people", user, "annotation", ""] = path.split('/').collect::<Vec<_>>()[..] {
+        let notes: Vec<_> = site
+            .articles
+            .iter()
+            .filter(|(kind, _, a)| is_first && *kind == "annotation" && a["user"]["id"] == user)
+            .map(|(_, _, a)| a)
+            .collect();
+        let items: String = notes
+            .iter()
+            .map(|a| {
+                let (url, title, book) = (str(&a["url"]), str(&a["title"]), str(&a["about"]));
+                format!(
+                    "<div class=\"annotations-item\"><div class=\"annotations-context\">\
+                     <h3><a href=\"https://book.douban.com/people/{user}/annotation/4/\" title=\"{book}\">{book} (1)</a></h3>\
+                     <ul class=\"rnotes\"><li class=\"item \"><h5><a href=\"{url}\">{title}</a></h5>\
+                     <div class=\"reading-note\"><div class=\"abstract\">{}</div></div></li></ul></div></div>",
+                    str(&a["abstract"]),
+                )
+            })
+            .collect();
+        return html(format!("<h1>笔记({})</h1>{items}", notes.len()));
+    }
     let rest = path.strip_prefix("/rexxar/api/v2/").unwrap_or_default();
     match rest.split('/').collect::<Vec<_>>()[..] {
         ["search"] => {
@@ -1179,6 +1201,23 @@ fn respond_community(
                     }))
                     .collect(),
             ),
+            "/subject/4/annotation" => html(
+                std::iter::once("<h1>活着的笔记(1)</h1>".to_string())
+                    .chain(of("annotation", None).iter().map(|n| {
+                        format!(
+                            "<li class=\"ctsh clearfix\" data-cid=\"{}\"><div class=\"con\">\
+                             <div class=\"nlst\"><h3><div class=\"note-toggle rr\"><a href=\"{}\">展开</a></div>\
+                             <a href=\"{}\">{}</a></h3></div>\
+                             <div class=\"clst\"><p class=\"user\"><a href=\"https://www.douban.com/people/{}/\" title=\"{}\">{}</a></p>\
+                             <div class=\"reading-note\"><div class=\"short\"><span>{}</span>\
+                             <p class=\"pl\"><span>{}</span>&nbsp;&nbsp;<span>5人喜欢</span></p></div></div></div></div></li>",
+                            str(&n["id"]), str(&n["url"]), str(&n["url"]), str(&n["title"]),
+                            str(&n["user"]["id"]), str(&n["user"]["name"]), str(&n["user"]["name"]),
+                            str(&n["abstract"]), str(&n["create_time"]),
+                        )
+                    }))
+                    .collect(),
+            ),
             "/j/search" => json(json!({"items": [], "total": 1, "more": false})),
             "/people/77/statuses" if query["p"] == "1" => html(
                 "<div class=\"new-status status-wrapper\" data-atype=\"topic\"><div class=\"title\">\
@@ -1186,7 +1225,7 @@ fn respond_community(
                  <span class=\"created_at\" title=\"2026-03-01 00:00:00\"></span></div>"
                     .into(),
             ),
-            "/people/77/statuses" => html(String::new()),
+            "/people/77/statuses" | "/people/42/statuses" => html(String::new()),
             _ => None,
         },
     }
@@ -3692,6 +3731,70 @@ fn diaries_at_new_addresses_are_still_diaries() {
         (&post["title"], &post["excerpt"], &post["replies"]),
         (&json!("新版日记"), &json!("开头"), &json!(17))
     );
+}
+
+#[test]
+fn book_annotations_are_listed_only_when_named() {
+    let w = world_with_articles();
+    let mut site = w.site.lock().unwrap();
+    let note = json!({
+        "id": "501", "title": "先验演绎笔记", "abstract": "关于演绎的批注",
+        "about": "活着",
+        "user": {"type": "user", "id": "42", "name": "测试"},
+        "url": "https://www.douban.com/topic/501/?_spm_id=QUJD",
+        "create_time": "2026-03-02 10:00:00", "content": "<p>笔记正文</p>",
+    });
+    site.articles.push(("annotation", "501", note));
+    site.works.insert(
+        "61".into(),
+        json!({"id": "61", "type": "music", "title": "某专辑"}),
+    );
+    drop(site);
+
+    // 显式列出个人笔记与图书笔记
+    let mine = w.ok(&["list", "笔记"]);
+    assert_eq!(mine["total"], 1);
+    assert_eq!(
+        (
+            &mine["posts"][0]["kind"],
+            &mine["posts"][0]["title"],
+            &mine["posts"][0]["about"]
+        ),
+        (&json!("annotation"), &json!("先验演绎笔记"), &json!("活着"))
+    );
+
+    let of_book = w.ok(&["list", "笔记", "--of", "4"]);
+    assert_eq!(of_book["total"], 1);
+    assert_eq!(
+        (&of_book["posts"][0]["id"], &of_book["posts"][0]["likes"]),
+        (&json!("501"), &json!(5))
+    );
+
+    // 默认“社区”不混入读书笔记
+    let community = w.ok(&["list", "社区"]);
+    assert!(
+        community["posts"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|p| p["kind"] != "annotation")
+    );
+
+    // 非图书作品没有读书笔记
+    w.fails(
+        &[
+            "list",
+            "笔记",
+            "--of",
+            "https://music.douban.com/subject/61/",
+        ],
+        2,
+        "invalid_input",
+    );
+
+    // 在个人范围显式指定 --kind 笔记 可搜索
+    let found = w.ok(&["search", "演绎", "--of", "我", "--kind", "笔记"]);
+    assert_eq!(found["posts"][0]["id"], "501");
 }
 
 #[test]

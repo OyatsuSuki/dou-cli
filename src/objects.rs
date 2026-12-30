@@ -174,9 +174,12 @@ impl App {
             (Object::Person(p), What::Following) => Listing::People(p, Relation::Following),
             (Object::Person(p), What::Followers) => Listing::People(p, Relation::Followers),
             (Object::Person(p), What::Groups) => Listing::Groups(p),
-            (Object::Person(p), What::Community) => posts(Range::Person(p), &PostKind::ALL),
+            (Object::Person(p), What::Community) => posts(Range::Person(p), &PostKind::COMMUNITY),
             (Object::Person(p), What::Notes) => posts(Range::Person(p), &[PostKind::Note]),
             (Object::Person(p), What::Reviews) => posts(Range::Person(p), &[PostKind::Review]),
+            (Object::Person(p), What::Annotations) => {
+                posts(Range::Person(p), &[PostKind::Annotation])
+            }
             (Object::Person(p), What::Statuses) => posts(Range::Person(p), &[PostKind::Status]),
             (Object::Person(p), What::Mail) => Listing::Mail((!p.is_me).then_some(p)),
             (Object::Person(p), what) if p.is_me => match what {
@@ -194,6 +197,11 @@ impl App {
             (Object::Work(kind, id), What::Reviews) => {
                 posts(Range::Works(vec![(kind, id)]), &[PostKind::Review])
             }
+            (Object::Work(WorkKind::Book, id), What::Annotations) => posts(
+                Range::Works(vec![(WorkKind::Book, id)]),
+                &[PostKind::Annotation],
+            ),
+            (Object::Work(_, _), What::Annotations) => return invalid("只有图书有读书笔记"),
             (Object::Work(kind, id), What::ShortReviews) => {
                 Listing::Comments(Comments::OfWork(kind, id))
             }
@@ -208,9 +216,9 @@ impl App {
             (object, _) => {
                 return invalid(match object {
                     Object::Person(_) => {
-                        "对别人可以列出 记录、关注、粉丝、小组、豆列、社区、日记、评论、广播、豆邮；其他的豆瓣只让本人看。某人在小组里发的帖子，用 dou search <词> --of <人> --of <小组> 查找"
+                        "对别人可以列出 记录、关注、粉丝、小组、豆列、社区、日记、评论、笔记、广播、豆邮；其他的豆瓣只让本人看。某人在小组里发的帖子，用 dou search <词> --of <人> --of <小组> 查找"
                     }
-                    Object::Work(..) => "作品可以列出 评论、短评、相似",
+                    Object::Work(..) => "作品可以列出 评论、短评、相似；图书还可以列出 笔记",
                     Object::Doulist { .. } => "豆列可以列出 条目，用 --kind 只看其中几类",
                     Object::Chart(_) => "榜单可以列出 条目",
                     Object::Group(_) => {

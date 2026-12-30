@@ -15,11 +15,19 @@ pub enum PostKind {
     Review,
     /// 广播，包括豆瓣新版的“动态”。
     Status,
-    /// 读书笔记。没有搜索入口，只在豆列里见得到。
+    /// 读书笔记。默认不含在“社区”中，需显式指定“笔记”。
     Annotation,
 }
 
 impl PostKind {
+    /// “社区”默认包含的四类文章（不含读书笔记，避免大量摘录混入）。
+    pub const COMMUNITY: [PostKind; 4] = [
+        PostKind::Topic,
+        PostKind::Note,
+        PostKind::Review,
+        PostKind::Status,
+    ];
+
     pub const ALL: [PostKind; 5] = [
         PostKind::Topic,
         PostKind::Note,
@@ -52,7 +60,7 @@ impl PostKind {
     pub fn parse(text: &str) -> Option<Vec<Self>> {
         let text = text.trim().to_lowercase();
         if matches!(text.as_str(), "社区" | "community") {
-            return Some(Self::ALL.to_vec());
+            return Some(Self::COMMUNITY.to_vec());
         }
         if matches!(text.as_str(), "书评" | "影评" | "乐评" | "长评") {
             return Some(vec![PostKind::Review]);
