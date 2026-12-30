@@ -197,7 +197,7 @@ fn by_function_words(title: &str) -> Option<&'static str> {
         let hits = words.iter().filter(|w| list.split(' ').any(|x| x == **w));
         (hits.count(), language)
     });
-    scores.sort_by(|a, b| b.0.cmp(&a.0));
+    scores.sort_by_key(|(hits, _)| std::cmp::Reverse(*hits));
     // 几种语言不分高下时不猜。
     (scores[0].0 > scores[1].0).then_some(scores[0].1)
 }
