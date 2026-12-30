@@ -296,11 +296,13 @@ impl App {
             let label = status.label(kinds[0]);
             // 翻页期间列表变化会让同一个作品出现两次，所以按 ID 计数。
             let (mut start, mut ids, mut short_pages) = (0, BTreeSet::new(), Vec::new());
+            let mut unreadable = BTreeMap::new();
             let total = loop {
                 let page = douban.records_of(&user, section, status, start)?;
                 if page.records.len() < PAGE_SIZE.min(page.total.saturating_sub(start)) {
                     short_pages.push(start);
                 }
+                unreadable.extend(page.unreadable);
                 ids.extend(page.records.iter().map(|r| r.id.clone()));
                 records.extend(page.records.into_iter().map(|r| (r.id.clone(), r)));
                 start += PAGE_SIZE;
@@ -309,17 +311,29 @@ impl App {
                     break page.total;
                 }
             };
-            let mut got = ids.len();
+            let mut found = Vec::new();
+            let searched = find_omitted(
+                &douban,
+                section,
+                status,
+                &short_pages,
+                &records,
+                &mut found,
+                &mut unreadable,
+            );
+            let got = ids.len() + found.len();
+            for record in found {
+                eprintln!("{label}：补上列表漏掉的《{}》", record.title);
+                unreadable.remove(&record.id);
+                records.insert(record.id.clone(), record);
+            }
             let mut problem = String::new();
-            match find_omitted(&douban, section, status, &short_pages, &records) {
-                Ok(found) => {
-                    got += found.len();
-                    for record in found {
-                        eprintln!("{label}：补上列表漏掉的《{}》", record.title);
-                        records.insert(record.id.clone(), record);
-                    }
-                }
-                Err(e) => problem = format!("（查找时出错：{e}）"),
+            if let Some((id, reason)) = unreadable.first_key_value() {
+                let count = unreadable.len();
+                problem = format!("，有 {count} 条读不出来（例如 ID {id}：{reason}）");
+            }
+            if let Err(e) = searched {
+                problem += &format!("（查找时出错：{e}）");
             }
             if got < total {
                 problems.push(format!(
@@ -383,6 +397,9 @@ impl App {
                 let (mut start, mut found) = (0, 0);
                 loop {
                     let page = douban.records_of(&person.author.id, section, status, start)?;
+                    for (id, reason) in &page.unreadable {
+                        eprintln!("跳过读不懂的记录 ID {id}：{reason}");
+                    }
                     let before = records.len();
                     records.extend(page.records.into_iter().filter(|r| filter.matches(r)));
                     found += records.len() - before;
@@ -1363,25 +1380,33 @@ fn of_kinds(mut records: Vec<Record>, kinds: &[WorkKind]) -> Vec<Record> {
     records
 }
 
-/// 逐条读取网页列表里有、列表接口却漏掉的记录。
+/// 逐条读取网页列表里有、列表接口却漏掉的记录。个别读不出来的记下原因，不影响其余的；
+/// 中途停下时，`found` 里仍有已经找到的。
 fn find_omitted(
     douban: &Douban,
     section: &str,
     status: Status,
     short_pages: &[usize],
     known: &BTreeMap<String, Record>,
-) -> Result<Vec<Record>> {
-    let mut found: Vec<Record> = Vec::new();
+    found: &mut Vec<Record>,
+    unreadable: &mut BTreeMap<String, String>,
+) -> Result<()> {
     for start in short_pages {
         for id in douban.web_list_ids(section, status, *start)? {
             if known.contains_key(&id) || found.iter().any(|r| r.id == id) {
                 continue;
             }
-            let record = douban.my_record(douban.kind_of(&id)?, &id)?.1;
-            found.extend(record.filter(|r| r.state.status == status));
+            let read = douban.kind_of(&id).and_then(|k| douban.my_record(k, &id));
+            match read {
+                Ok((_, record)) => found.extend(record.filter(|r| r.state.status == status)),
+                Err(e @ (Error::Auth(_) | Error::Blocked(_) | Error::Network(_))) => return Err(e),
+                Err(e) => {
+                    unreadable.insert(id, e.to_string());
+                }
+            }
         }
     }
-    Ok(found)
+    Ok(())
 }
 
 /// 改动会用到、而用户既没批准过也没用过的标签。撤销是恢复原样，不算新建。

@@ -77,6 +77,8 @@ struct Reply {
 /// 一页个人记录。
 pub struct Page {
     pub records: Vec<Record>,
+    /// 读不懂而跳过的记录：ID 和原因。
+    pub unreadable: Vec<(String, String)>,
     pub total: usize,
 }
 
@@ -327,12 +329,21 @@ impl Douban {
         else {
             return Err(Error::Parse("记录列表缺少 interests 或 total".into()));
         };
-        let records = items
-            .iter()
-            .map(|item| parse_record(&item["subject"], item))
-            .collect::<Result<_>>()?;
+        let mut records = Vec::new();
+        let mut unreadable = Vec::new();
+        for item in items {
+            match parse_record(&item["subject"], item) {
+                Ok(record) => records.push(record),
+                Err(e) => {
+                    let id = &item["subject"]["id"];
+                    let id = id.as_str().map_or(id.to_string(), str::to_string);
+                    unreadable.push((id, e.to_string()));
+                }
+            }
+        }
         Ok(Page {
             records,
+            unreadable,
             total: total as usize,
         })
     }
@@ -823,10 +834,11 @@ fn parse_work(work: &Value) -> Result<Work> {
         Value::Number(id) => id.to_string(),
         _ => return Err(missing("id")),
     };
-    let title = text(&work["title"]);
-    if title.is_empty() {
-        return Err(missing("title"));
-    }
+    // 个别条目没有标题，例如被豆瓣下架的，用 ID 代替，不能因此丢掉用户的记录。
+    let title = match text(&work["title"]) {
+        title if title.is_empty() => format!("无标题（{id}）"),
+        title => title,
+    };
     let kind = read_kind(work)?;
     let mut parsed = Work {
         kind,

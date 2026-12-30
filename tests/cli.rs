@@ -1722,6 +1722,31 @@ fn sync_keeps_everything_and_reports_the_tag_library() {
 }
 
 #[test]
+fn one_odd_record_does_not_stop_the_sync() {
+    let w = World::new();
+    // 被下架的条目可能没有标题，记录照样保留。
+    w.site.lock().unwrap().works.get_mut("4").unwrap()["title"] = json!("");
+    let synced = w.ok(&["sync"]);
+    assert_eq!(
+        (&synced["complete"], &synced["records"]),
+        (&json!(true), &json!(4))
+    );
+    let read = w.ok(&["list", "--status", "读过"]);
+    assert_eq!(read["records"][0]["title"], "无标题（4）");
+
+    // 完全读不懂的只跳过那一条，并说明是哪条；已有的不算移除。
+    w.site.lock().unwrap().works.get_mut("4").unwrap()["interest"]["tags"] = Value::Null;
+    let (code, synced) = w.run(&["sync"]);
+    let data = &synced["data"];
+    assert_eq!(
+        (code, &data["complete"], &data["records"], &data["removed"]),
+        (0, &json!(false), &json!(3), &json!(0))
+    );
+    assert!(synced["notices"].to_string().contains("ID 4"), "{synced:#}");
+    assert_eq!(w.ok(&["list"])["total"], 4);
+}
+
+#[test]
 fn sync_reads_every_page() {
     let w = World::new();
     for i in 1000..1120 {
