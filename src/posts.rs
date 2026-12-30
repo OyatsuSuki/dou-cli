@@ -1,9 +1,10 @@
 //! 查找和阅读用户发表的内容：合并各入口的结果，按需核对正文，存成表格或 Markdown。
 
 use crate::cli::{SearchArgs, ShowArgs};
+use crate::doulists::find_doulist;
 use crate::output::{Output, new_table};
 use crate::{App, absolute, check_overwrite, extension, write_file};
-use dou_cli::community::{Batch, Group, user_id};
+use dou_cli::community::{Activity, Batch, Group, user_id};
 use dou_cli::douban::Douban;
 use dou_cli::error::{Error, Result, invalid};
 use dou_cli::post::{Article, Author, Found, Match, Post, PostKind, PostLink, Query, Sort};
@@ -66,7 +67,13 @@ impl App {
         if args.status.is_some() {
             return invalid("--status 只用于查找作品");
         }
-        let query = Query::parse(&args.query.join(" "))?;
+        let words = args.query.join(" ");
+        let has_range = !args.r#in.is_empty() || args.by.is_some();
+        let query = if words.trim().is_empty() && has_range && args.group.is_empty() {
+            Query::everything()
+        } else {
+            Query::parse(&words)?
+        };
         check_kinds(&kinds, &args)?;
         // 查找要一会儿，不能等查完才发现存不了。
         if let Some(path) = &args.output.output {
@@ -75,6 +82,7 @@ impl App {
         }
         let douban = self.douban()?;
         let author = match &args.by {
+            Some(target) if is_me(target) => Some(douban.user(&self.session()?.user_id)?),
             Some(target) => Some(douban.user(user_id(target)?)?),
             None => None,
         };
@@ -103,8 +111,8 @@ impl App {
         if let Some(quota) = args.full {
             notices.extend(self.check_full_text(&douban, &query, &mut found, quota)?);
         }
-        // 列出某人或某作品的全部文章时，不沾边的不是搜索结果；搜索得到的则可能只是正文里才有。
-        let is_listing = args.about.is_some() || (args.by.is_some() && args.group.is_empty());
+        // 列出某个范围的全部文章时，不沾边的不是搜索结果；搜索得到的则可能只是正文里才有。
+        let is_listing = args.about.is_some() || (has_range && args.group.is_empty());
         let unchecked = found.iter().filter(|f| f.matched == Match::Unchecked);
         let unchecked = unchecked.count();
         if unchecked > 0 {
@@ -131,12 +139,18 @@ impl App {
         for f in &found {
             *by_match.entry(f.matched).or_default() += 1;
         }
-        let mut data =
-            json!({"query": args.query.join(" "), "total": found.len(), "by_match": by_match});
+        let mut data = json!({"query": words, "total": found.len(), "by_match": by_match});
         if args.output.output.is_some() {
-            let rows: Vec<_> = found.iter().map(cells).collect();
+            let mut columns = COLUMNS.to_vec();
+            let mut rows: Vec<_> = found.iter().map(cells).collect();
+            if found.iter().any(|f| !f.post.doulists.is_empty()) {
+                columns.push(("所在豆列", 30.0));
+                for (row, f) in rows.iter_mut().zip(&found) {
+                    row.push(f.post.doulists.join("、"));
+                }
+            }
             let file = self.save(args.output, "", |extension| {
-                write_report(extension, &COLUMNS, &rows)
+                write_report(extension, &columns, &rows)
             })?;
             data["file"] = json!(file);
         }
@@ -153,10 +167,12 @@ impl App {
         ]);
         for f in &page {
             let post = &f.post;
-            let place = match post.about.as_str() {
-                "" => String::new(),
-                about => format!("\n{about}"),
-            };
+            let mut place = String::new();
+            for name in [&post.about, &post.doulists.join("、")] {
+                if !name.is_empty() {
+                    place += &format!("\n{name}");
+                }
+            }
             table.add_row([
                 post.kind.label().into(),
                 format!("{}\n{}", post.heading(), f.passage),
@@ -199,6 +215,9 @@ impl App {
             return Ok(sources.collect());
         }
         let mut sources = Vec::new();
+        if !args.r#in.is_empty() {
+            return self.collections(douban, &args.r#in);
+        }
         if let Some(author) = author {
             if wants(PostKind::Note) {
                 let read = |page| douban.user_notes(&author.id, page);
@@ -212,7 +231,9 @@ impl App {
                 let read = |page| douban.user_statuses(author, page);
                 sources.push(Source::new("广播列表", THOROUGH, read));
             }
-            if wants(PostKind::Topic) {
+            if wants(PostKind::Topic) && args.by.as_deref().is_some_and(is_me) {
+                sources.push(my_topics(douban, "发过的帖子", Activity::Posted));
+            } else if wants(PostKind::Topic) {
                 notices.push(
                     "没有包括帖子：豆瓣不提供某个人发过的帖子，只能用 --group 指定小组来找".into(),
                 );
@@ -235,6 +256,38 @@ impl App {
                 }
                 Err(e) => notices.push(format!("没能搜索你加入的小组：{e}")),
             }
+        }
+        Ok(sources)
+    }
+
+    /// `--in` 指定的范围。
+    fn collections<'a>(&self, douban: &'a Douban, targets: &[String]) -> Result<Vec<Source<'a>>> {
+        let mut sources = Vec::new();
+        let mut doulists = Vec::new();
+        for target in targets {
+            match target.trim() {
+                "回复过" => {
+                    sources.push(my_topics(douban, "回复过的帖子", Activity::Replied));
+                }
+                "喜欢过" => {
+                    sources.push(my_topics(douban, "喜欢过的帖子", Activity::Liked));
+                }
+                "豆列" => {
+                    let all = douban.my_doulists()?.into_iter();
+                    doulists.extend(all.map(|d| (d.id, d.name)));
+                }
+                target => doulists.push(find_doulist(douban, target)?),
+            }
+        }
+        doulists.sort();
+        doulists.dedup_by(|a, b| a.0 == b.0);
+        for (id, name) in doulists {
+            sources.push(Source {
+                of: format!("“{name}”"),
+                ..Source::new("豆列", usize::MAX, move |page| {
+                    douban.doulist_posts(&id, page)
+                })
+            });
         }
         Ok(sources)
     }
@@ -359,6 +412,16 @@ impl App {
     }
 }
 
+pub fn is_me(target: &str) -> bool {
+    matches!(target.trim(), "我" | "me")
+}
+
+fn my_topics<'a>(douban: &'a Douban, name: &'static str, activity: Activity) -> Source<'a> {
+    Source::new(name, usize::MAX, move |page| {
+        douban.my_topics(activity, page)
+    })
+}
+
 /// 指定了范围时，要找的类型必须是那里有的。
 fn check_kinds(kinds: &[PostKind], args: &SearchArgs) -> Result<()> {
     let only = |kind| kinds == [kind];
@@ -368,7 +431,8 @@ fn check_kinds(kinds: &[PostKind], args: &SearchArgs) -> Result<()> {
     if args.about.is_some() && !only(PostKind::Review) {
         return invalid("--about 只能找作品的长篇评论，--kind 应为 评论，或者省略");
     }
-    if args.by.is_some() && args.group.is_empty() && only(PostKind::Topic) {
+    let is_someone_else = args.by.as_deref().is_some_and(|by| !is_me(by));
+    if is_someone_else && args.group.is_empty() && only(PostKind::Topic) {
         return invalid(
             "豆瓣不提供某个人发过的帖子，请同时用 --group 指定小组，例如 --by 主页链接 --group 小组链接",
         );
@@ -423,6 +487,16 @@ fn read_sources(sources: Vec<Source>, notices: &mut Vec<String>) -> Result<Vec<P
     Ok(posts)
 }
 
+/// 名字相同的；没有时找名字里包含这段文字的。
+pub fn named<'a, T>(items: &'a [T], name: impl Fn(&T) -> &str, target: &str) -> Vec<&'a T> {
+    let exact: Vec<&T> = items.iter().filter(|i| name(i) == target).collect();
+    if !exact.is_empty() {
+        return exact;
+    }
+    let partial = items.iter().filter(|i| name(i).contains(target));
+    partial.collect()
+}
+
 fn find_groups(douban: &Douban, targets: &[String]) -> Result<Vec<Group>> {
     let mut joined: Option<Vec<Group>> = None;
     let mut groups = Vec::new();
@@ -444,12 +518,7 @@ fn find_groups(douban: &Douban, targets: &[String]) -> Result<Vec<Group>> {
             Some(joined) => joined,
             None => joined.insert(douban.joined_groups()?),
         };
-        let exact = joined.iter().filter(|g| g.name == target);
-        let mut matches: Vec<&Group> = exact.collect();
-        if matches.is_empty() {
-            matches = joined.iter().filter(|g| g.name.contains(target)).collect();
-        }
-        match &matches[..] {
+        match &named(joined, |g| &g.name, target)[..] {
             [group] => groups.push(Group {
                 id: group.id.clone(),
                 name: group.name.clone(),

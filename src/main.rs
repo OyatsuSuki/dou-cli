@@ -1,4 +1,5 @@
 mod cli;
+mod doulists;
 mod output;
 mod posts;
 mod search;
@@ -8,6 +9,7 @@ use cli::*;
 use dou_cli::apply::{Change, Effects, Engine, Report, Target};
 use dou_cli::config::{Config, DatePolicy, KEYS, WriteMode};
 use dou_cli::douban::{Douban, PAGE_SIZE};
+use dou_cli::doulist::doulist_id;
 use dou_cli::error::{Error, Result, invalid};
 use dou_cli::login::login_by_qr;
 use dou_cli::model::{
@@ -151,7 +153,12 @@ fn dispatch(app: &mut App, command: Command) -> Result<Output> {
                 .collect();
             app.write("write_delete", changes, &write, EXACT, true)
         }
-        Command::Export { filter, output } => app.export(&filter, output),
+        Command::Export {
+            r#in: Some(doulist),
+            filter,
+            output,
+        } => app.export_doulist(&doulist, &filter.kinds, output),
+        Command::Export { filter, output, .. } => app.export(&filter, output),
         Command::Import {
             file,
             write,
@@ -171,6 +178,7 @@ fn dispatch(app: &mut App, command: Command) -> Result<Output> {
             out.table = Some(table);
             Ok(out)
         }
+        Command::Doulist(command) => app.doulist(command),
         Command::Tag(command) => app.tag(command),
         Command::Sync { kinds, details } => {
             let kinds = kinds.parse()?;
@@ -404,6 +412,10 @@ impl App {
     }
 
     fn show(&self, args: ShowArgs) -> Result<Output> {
+        if let Some(id) = args.targets.iter().find_map(|t| doulist_id(t)) {
+            let id = id.to_string();
+            return self.show_doulist(&id, args);
+        }
         let links: Vec<_> = args.targets.iter().map(|t| PostLink::parse(t)).collect();
         if links.iter().any(Option::is_some) {
             let Some(links) = links.into_iter().collect() else {
@@ -412,7 +424,9 @@ impl App {
             return self.show_posts(links, args);
         }
         if args.replies || args.output.is_some() {
-            return invalid("--replies 和 -o 只用于文章，请写小组帖子、日记、评论或广播的链接");
+            return invalid(
+                "--replies 和 -o 只用于文章，请写小组帖子、日记、评论、广播或豆列的链接",
+            );
         }
         match &args.targets[..] {
             [target] => self.show_work(target, args.raw),
@@ -989,6 +1003,22 @@ impl App {
     }
 
     /// `live_preview` 为真时，预览也读取豆瓣上的现状，不依赖本地库。
+    /// 这次是写入还是只预览，由参数和配置决定；第一次用到某项配置时附上说明。
+    fn may_write(&self, key: &str, args: &WriteArgs) -> Result<(bool, Vec<String>)> {
+        let mode = self.config.write_mode(key)?;
+        if mode == WriteMode::Deny && args.apply {
+            return Err(Error::Denied(format!(
+                "配置项 {key} 为 deny，禁止写入。需要用户自己决定是否修改这项配置"
+            )));
+        }
+        let mut notices = Vec::new();
+        if !self.config.is_set(key) && self.store()?.first_time(key)? {
+            notices.push(first_time_notice(key));
+        }
+        let apply = args.apply || (mode == WriteMode::Apply && !args.preview);
+        Ok((apply, notices))
+    }
+
     fn write(
         &self,
         key: &str,
@@ -997,19 +1027,9 @@ impl App {
         effects: Effects,
         live_preview: bool,
     ) -> Result<Output> {
-        let mode = self.config.write_mode(key)?;
-        if mode == WriteMode::Deny && args.apply {
-            return Err(Error::Denied(format!(
-                "配置项 {key} 为 deny，禁止写入。需要用户自己决定是否修改这项配置"
-            )));
-        }
-        let apply = args.apply || (mode == WriteMode::Apply && !args.preview);
+        let (apply, mut notices) = self.may_write(key, args)?;
         let douban = self.douban()?;
         let mut store = self.store()?;
-        let mut notices = Vec::new();
-        if !self.config.is_set(key) && store.first_time(key)? {
-            notices.push(first_time_notice(key));
-        }
 
         let local: BTreeMap<String, Record> = store
             .records()?

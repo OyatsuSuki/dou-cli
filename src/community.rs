@@ -28,6 +28,13 @@ pub struct Batch {
     pub more: bool,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Activity {
+    Posted,
+    Replied,
+    Liked,
+}
+
 pub struct Group {
     /// 数字 ID 或小组自己起的短名，两者在豆瓣都能用。
     pub id: String,
@@ -155,6 +162,30 @@ impl Douban {
         Ok(Batch {
             posts: reviews.filter_map(|r| parse_review(r, work)).collect(),
             more: total > start + REVIEW_PAGE,
+        })
+    }
+
+    /// 自己在小组里发过、回复过或喜欢过的帖子。页面上的时间是最后回复的时间，所以不取。
+    pub fn my_topics(&self, activity: Activity, page: usize) -> Result<Batch> {
+        let session = self.session()?;
+        let start = page * GROUP_PAGE;
+        let section = match activity {
+            Activity::Posted => "publish",
+            Activity::Replied => "reply",
+            Activity::Liked => "likes",
+        };
+        let path = format!("group/people/{}/{section}?start={start}", session.user_id);
+        let html = self.web_page(&self.hosts.www, &path)?;
+        let mut posts: Vec<Post> = html.split("<tr").filter_map(parse_group_row).collect();
+        if activity == Activity::Posted {
+            for post in &mut posts {
+                post.author.id = session.user_id.clone();
+                post.author.name = session.name.clone().unwrap_or_default();
+            }
+        }
+        Ok(Batch {
+            posts,
+            more: next_start(&html, start).is_some(),
         })
     }
 
@@ -307,6 +338,14 @@ fn parse_post(item: &Value) -> Option<Post> {
     Some(post)
 }
 
+/// 网页列表下一页的起点；必须在当前页之后，以免来回翻。
+pub(crate) fn next_start(html: &str, current: usize) -> Option<usize> {
+    let next = between(html, "<link rel=\"next\" href=\"", "\"")?;
+    let digits = next.split_once("start=")?.1;
+    let digits: String = digits.chars().take_while(char::is_ascii_digit).collect();
+    digits.parse().ok().filter(|start| *start > current)
+}
+
 fn number_before(text: &str, unit: &str) -> u64 {
     let Some((before, _)) = text.split_once(unit) else {
         return 0;
@@ -321,7 +360,7 @@ fn parse_group_row(row: &str) -> Option<Post> {
     let link = between(row, "<a ", "</a>")?;
     let mut post = Post::new(&unescape(between(link, "href=\"", "\"")?))?;
     post.title = unescape(between(link, "title=\"", "\"")?);
-    let time = row.split_once("td-time").map_or("", |(_, rest)| rest);
+    let time = between(row, "td-time", "</td>").unwrap_or_default();
     post.created_at = between(time, "title=\"", "\"").unwrap_or_default().into();
     let (_, rest) = row.split_once("td-reply")?;
     post.replies = number_before(&plain(&format!("<{rest}")), "回复");

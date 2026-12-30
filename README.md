@@ -14,7 +14,7 @@
 
 豆瓣的“想读”里常常积着几百本书，其中不少早就读完了，只是没有回去改。在网页上要一本一本点开。dou 把它们导出成一张表，你在表里选好哪些读过、哪些在读，顺手填上评分和短评，再一次写回豆瓣。
 
-它也能查找作品并新增标记，查询、统计、备份和修改已有的记录，还能在小组帖子、日记、长篇评论和广播里[查找文章](#查找文章)。图书、电影、剧集、音乐和游戏用的是同一套命令。命令默认输出 JSON，方便 AI agent 调用；加 `--table` 则显示成表格。这不是豆瓣官方的工具。
+它也能查找作品并新增标记，查询、统计、备份和修改已有的记录，还能在小组帖子、日记、长篇评论和广播里[查找文章](#查找文章)，查看和修改[豆列](#豆列)。图书、电影、剧集、音乐和游戏用的是同一套命令。命令默认输出 JSON，方便 AI agent 调用；加 `--table` 则显示成表格。这不是豆瓣官方的工具。
 
 ## 安装
 
@@ -122,11 +122,19 @@ dou search '"存在与时间" 翻译' --kind 日记,评论       # 只找其中�
 dou search 康德 --group 小组链接或名字                 # 只在一个小组里找
 dou search 康德 --by 对方主页的链接                    # 只找一个人写的日记、评论和广播
 dou search 结局 --about 1292052                        # 只找一部作品的长篇评论
+dou search 康德 --in 豆列                              # 只在你创建和关注的豆列里找
 ```
 
 空格隔开的每个词都要出现。结果会写明词出现在标题还是正文里；豆瓣给出了、但标题和摘要里没有这些词的，标为“未核对”，排在最后。加 `--full` 会打开这些文章读正文，不相符的去掉，相符的显示命中的那一段。默认最多读 30 篇，可以写成 `--full=100`；读过的存在本机，下次不用再读。
 
 `--sort time` 按时间排，`--sort likes` 按赞数排。默认列出 20 篇，用 `--limit` 改；`-o 结果.xlsx` 把全部结果存成表格。
+
+**找自己留下的。** `--by 我` 找你写的日记、评论、广播和在小组里发过的帖子；`--in 回复过`、`--in 喜欢过` 找你回复过、喜欢过的小组帖子；`--in` 后面写豆列的链接或名字，就只找那一个豆列。不写要找的词，就全部列出：
+
+```bash
+dou search --in 回复过 --table
+dou search 译本 --in 豆列 --in 喜欢过 --table            # 可以写几个范围
+```
 
 **读全文。** 把结果里的链接原样交给 `dou show`，可以一次写几个。链接里有问号，要加引号：
 
@@ -143,6 +151,27 @@ dou show '<链接>' '<链接>' --replies -o 文章           # 连同回复，�
 - 较新的帖子要用搜索结果里带 `_spm_id` 的完整链接才能打开。
 
 这些命令只读取，不会在豆瓣上发布或修改任何内容。
+
+## 豆列
+
+```bash
+dou doulist list --table                               # 你创建和关注的豆列
+dou show 豆列链接 --table                              # 一个豆列的全部内容，作品会注明你标记过没有
+dou show 豆列链接 -o 文章                              # 把里面的文章每篇存成一个 Markdown 文件
+dou export --in 豆列链接或名字                         # 把里面的作品做成修改清单，填好后用 dou import 写入
+```
+
+修改自己的豆列也是默认只预览，加 `--apply` 才写入：
+
+```bash
+dou doulist new 今年要读的 --private                   # 新建，--private 是仅自己可见
+dou doulist add 今年要读的 1084336 '<文章链接>' --comment 朋友推荐
+dou doulist remove 今年要读的 1084336
+```
+
+添加时不发广播。已经在豆列里的不会重复添加，写了 `--comment` 则更新附言。`dou undo` 不管豆列：移除之后可以再加回来，但原来的附言和位置不会恢复，所以预览会列出附言。删除整个豆列、改名和调整顺序请在豆瓣网页上做。
+
+关注的豆列以豆瓣列出的为准，可能比页面上写的数目少。在全部豆列里查找时，要逐个打开，二三十个约需一分钟。
 
 ## 用标签归类
 
@@ -192,13 +221,15 @@ dou stats --status 看过 --by year --by creator     # 只看影视的某几项
 | 查找和查看 | `dou search` | 在豆瓣上查找作品或文章；`--from` 批量查找作品 |
 | | `dou show <作品>` | 一个作品的信息、你的记录和标记过的其他版本 |
 | | `dou show <文章链接>…` | 文章全文；`--replies` 附上回复，`-o <目录>` 存成 Markdown |
+| | `dou show <豆列链接>` | 豆列的内容；`-o <目录>` 保存里面的文章 |
 | | `dou list` | 筛选本地记录；`--details` 附上简介和常用标签 |
 | | `dou stats` | 统计本地记录 |
 | 修改 | `dou set <作品>…` | 新增或修改 |
 | | `dou delete <作品>…` | 删除 |
-| | `dou export` | 导出修改清单；`-o backup.json` 则是备份 |
+| | `dou export` | 导出修改清单；`--in <豆列>` 导出豆列里的作品，`-o backup.json` 则是备份 |
 | | `dou import <清单>` | 读回清单，预览或写入 |
 | | `dou history`、`dou undo <批次号>` | 写入历史和撤销 |
+| 豆列 | `dou doulist list`、`new`、`add`、`remove` | 列出、新建，添加和移除内容 |
 | 标签表 | `dou tag list`、`export`、`import`、`assign` | 查看、申请、批准标签，按标签归类 |
 | 本机 | `dou sync` | 同步记录，`--kind` 可以只同步一类；`--details` 再收集归类线索 |
 | | `dou login`、`logout`、`whoami` | 账号 |
@@ -248,9 +279,9 @@ dou config set auto_update off         # 不检查
 
 | 名称 | 默认值 | 说明 |
 |---|---|---|
-| `write_single` | `preview` | 只写了一个作品的 `dou set`：`deny` 禁止写入，`preview` 默认只预览，`apply` 直接写入 |
-| `write_batch` | `preview` | `dou import`、`dou undo` 和写了多个作品的 `dou set`，取值同上 |
-| `write_delete` | `preview` | `dou delete`，取值同上 |
+| `write_single` | `preview` | 只写了一个作品的 `dou set`、`dou doulist new` 和只加一项的 `dou doulist add`：`deny` 禁止写入，`preview` 默认只预览，`apply` 直接写入 |
+| `write_batch` | `preview` | `dou import`、`dou undo`、写了多个作品的 `dou set` 和加多项的 `dou doulist add`，取值同上 |
+| `write_delete` | `preview` | `dou delete` 和 `dou doulist remove`，取值同上 |
 | `broadcast` | `false` | 修改时是否发广播 |
 | `on_date_change` | `ask` | 标记日期会改变时：`ask` 停下询问，`accept` 接受，`comment` 附在短评末尾 |
 | `comment_on_status_change` | `separate` | 改状态时旧短评：`separate` 留在旧状态，`keep` 沿用 |

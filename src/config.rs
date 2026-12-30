@@ -42,19 +42,19 @@ pub const KEYS: &[Key] = &[
         name: "write_single",
         default: "preview",
         kind: WRITE,
-        help: "新增或修改一条（dou set）：deny 禁止写入，preview 只预览、加 --apply 才写入，apply 直接写入",
+        help: "新增或修改一条（dou set、dou doulist new、dou doulist add）：deny 禁止写入，preview 只预览、加 --apply 才写入，apply 直接写入",
     },
     Key {
         name: "write_batch",
         default: "preview",
         kind: WRITE,
-        help: "一次写入多条（dou import、dou undo、写了多个作品的 dou set），取值含义同上",
+        help: "一次写入多条（dou import、dou undo、写了多个作品的 dou set、加多项的 dou doulist add），取值含义同上",
     },
     Key {
         name: "write_delete",
         default: "preview",
         kind: WRITE,
-        help: "删除记录（dou delete），取值含义同上",
+        help: "删除记录（dou delete），或从豆列移除（dou doulist remove），取值含义同上",
     },
     Key {
         name: "broadcast",

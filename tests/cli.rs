@@ -34,8 +34,20 @@ struct Site {
     mixed_left: Option<usize>,
     /// 读过哪些文章的全文。
     articles_read: Vec<String>,
+    doulists: Vec<FakeDoulist>,
+    /// 小组页面上的三个列表（publish、reply、likes）里各有哪些帖子。
+    my_topics: BTreeMap<&'static str, Vec<&'static str>>,
     /// GitHub 上的最新版本：版本号、程序内容、校验文件。
     release: Option<(&'static str, String, String)>,
+}
+
+struct FakeDoulist {
+    id: String,
+    name: String,
+    own: bool,
+    private: bool,
+    /// 内容的编号、ID 和附言。编号为空表示已被删除。
+    items: Vec<(String, String, String)>,
 }
 
 const COPY: &str = if cfg!(windows) { "copy.exe" } else { "copy" };
@@ -334,6 +346,9 @@ fn respond(
             work["interest"] = Value::Null;
             return (200, json!({"r": 0, "html": ""}), None);
         }
+        if let Some(rest) = path.strip_prefix("/j/doulist/") {
+            return (200, change_doulist(site, rest, &form), None);
+        }
         let parts: Vec<&str> = path
             .trim_start_matches("/rexxar/api/v2/")
             .split('/')
@@ -359,6 +374,9 @@ fn respond(
             "create_time": date,
         });
         return (200, record.clone(), None);
+    }
+    if let Some(reply) = respond_doulists(site, path, query) {
+        return reply;
     }
     if let Some(reply) = respond_community(site, path, query) {
         return reply;
@@ -517,6 +535,138 @@ fn respond(
         json!({"msg": "not_found", "code": 404, "localized_message": "要访问的内容不存在"}),
         None,
     )
+}
+
+fn change_doulist(site: &mut Site, path: &str, form: &BTreeMap<String, String>) -> Value {
+    if path == "add" {
+        site.doulists.push(FakeDoulist {
+            id: "50009".into(),
+            name: form["title"].clone(),
+            own: true,
+            private: form["is_private"] == "true",
+            items: Vec::new(),
+        });
+        return json!({"r": 0, "err": "", "id": "50009"});
+    }
+    let (id, action) = path.split_once('/').unwrap();
+    let list = site.doulists.iter_mut().find(|d| d.id == id).unwrap();
+    assert!(list.own);
+    if action == "removeitem" {
+        list.items
+            .retain(|(cate, id, _)| (cate, id) != (&form["tkind"], &form["tid"]));
+        return json!({"r": 0});
+    }
+    assert_eq!((action, form["sync_to_mb"].as_str()), ("additem", ""));
+    let (cate, id, comment) = (&form["skind"], &form["sid"], &form["comment"]);
+    match list.items.iter_mut().find(|i| (&i.0, &i.1) == (cate, id)) {
+        Some(item) => item.2 = comment.clone(),
+        None => list
+            .items
+            .insert(0, (cate.clone(), id.clone(), comment.clone())),
+    }
+    json!({"r": 0})
+}
+
+/// 豆列和自己的小组帖子，都是网页。
+fn respond_doulists(site: &Site, path: &str, query: &BTreeMap<String, String>) -> Option<Reply> {
+    let start: usize = query.get("start").map_or(0, |s| s.parse().unwrap());
+    let html = |text: String| Some((200, Value::String(text), None));
+    if let Some(section) = path.strip_prefix("/people/42/doulists/") {
+        let lists = site.doulists.iter().filter(|d| d.own == (section == "all"));
+        let lists = lists.map(|d| {
+            let lock = if d.private {
+                "<i class=\"is-private\"></i>"
+            } else {
+                ""
+            };
+            format!(
+                "<li><h3><a href=\"https://www.douban.com/doulist/{}/\">{}</a>{lock}</h3>\
+                 <div class=\"meta\">2026-01-02 03:04:05&nbsp;更新 · 标记过0/{}</div></li>",
+                d.id,
+                d.name,
+                d.items.len(),
+            )
+        });
+        return html(format!(
+            "<ul class=\"doulist-list\">{}</ul>",
+            lists.collect::<String>()
+        ));
+    }
+    if let Some(section) = path.strip_prefix("/group/people/42/")
+        && let Some(topics) = site.my_topics.get(section)
+    {
+        let rows = topics.iter().map(|id| {
+            let topic = &site.articles.iter().find(|a| a.1 == *id).unwrap().2;
+            format!(
+                "<tr><td class=\"title\"><a href=\"{}\" title=\"{}\">…</a></td>\
+                 <td class=\"td-reply\">2回复</td><td class=\"td-time\">今天10:58</td>\
+                 <td class=\"td-group\"><a href=\"x\">{}</a></td></tr>",
+                topic["url"].as_str().unwrap(),
+                topic["title"].as_str().unwrap(),
+                topic["group"]["name"].as_str().unwrap(),
+            )
+        });
+        return html(rows.collect());
+    }
+    let id = path.strip_prefix("/doulist/")?.trim_end_matches('/');
+    let list = site.doulists.iter().find(|d| d.id == id)?;
+    let is_work = |cate: &str| ["1001", "1002", "1003", "3114"].contains(&cate);
+    let only_posts = query.get("sub_type").is_some_and(|t| t == "10");
+    let items: Vec<_> = (list.items.iter())
+        .filter(|(cate, ..)| !only_posts || !is_work(cate))
+        .collect();
+    let mut page = format!(
+        "<h1><span>{}</span>{}</h1>{}",
+        list.name,
+        if list.private {
+            "<i class=\"is-private\"></i>"
+        } else {
+            ""
+        },
+        if list.own {
+            "<div class=\"doulist-admin\"></div>"
+        } else {
+            ""
+        },
+    );
+    for (cate, id, comment) in items.iter().skip(start).take(25) {
+        page += "<div class=\"doulist-item\">";
+        if cate.is_empty() {
+            page += "该内容你没有权限查看或已被作者删除。</div>";
+            continue;
+        }
+        let (title, url, about) = if is_work(cate) {
+            let work = &site.works[id];
+            let url = format!("https://book.douban.com/subject/{id}/");
+            (
+                work["title"].clone(),
+                json!(url),
+                json!("作者: 某作者<br />出版社: 某出版社"),
+            )
+        } else {
+            let article = &site.articles.iter().find(|a| a.1 == id).unwrap().2;
+            let page = format!("https://www.douban.com/review/{id}/");
+            let url = article.get("url").cloned().unwrap_or(json!(page));
+            (article["title"].clone(), url, article["abstract"].clone())
+        };
+        let str = |v: Value| v.as_str().unwrap().to_string();
+        page += &format!(
+            "<a data-id=\"{id}\" data-cate=\"{cate}\" data-url=\"{}\" data-title=\"{}\"></a>\
+             <div class=\"abstract\">{}</div>",
+            str(url),
+            str(title),
+            str(about),
+        );
+        if !comment.is_empty() {
+            page +=
+                &format!("<blockquote class=\"comment\"><span>评语：</span>{comment}</blockquote>");
+        }
+        page += "<time class=\"time\">2026-01-02 03:04:05</time></div>";
+    }
+    if items.len() > start + 25 {
+        page += &format!("<link rel=\"next\" href=\"?start={}\"/>", start + 25);
+    }
+    html(page)
 }
 
 /// 小组、日记、评论和广播。各入口给出的字段和格式与真实豆瓣一致。
@@ -1791,8 +1941,12 @@ fn world_with_every_kind() -> World {
 }
 
 fn ids(data: &Value) -> Vec<&str> {
-    let records = data["records"].as_array().unwrap();
-    records.iter().map(|r| r["id"].as_str().unwrap()).collect()
+    ids_in(&data["records"])
+}
+
+fn ids_in(list: &Value) -> Vec<&str> {
+    let list = list.as_array().unwrap().iter();
+    list.map(|r| r["id"].as_str().unwrap()).collect()
 }
 
 #[test]
@@ -2189,4 +2343,204 @@ fn articles_are_read_in_full_and_saved() {
     let table = std::fs::read_to_string(w.path("结果.csv")).unwrap();
     assert!(table.contains("日记,康德译本比较,某人"), "{table}");
     w.ok(&["search", "译本", "--kind", "日记", "-o", "结果.xlsx"]);
+}
+
+/// 两个自己的豆列和一个关注的。
+fn world_with_doulists() -> World {
+    let w = world_with_articles();
+    let list = |id: &str, name: &str, own, items: &[(&str, &str, &str)]| FakeDoulist {
+        id: id.into(),
+        name: name.into(),
+        own,
+        private: id == "50001",
+        items: (items.iter())
+            .map(|(cate, id, comment)| (cate.to_string(), id.to_string(), comment.to_string()))
+            .collect(),
+    };
+    // 第二页才有文章。
+    let mut long = vec![("", "", ""); 25];
+    long.push(("1012", "30", ""));
+    let mut site = w.site.lock().unwrap();
+    site.doulists = vec![
+        list(
+            "50001",
+            "待读",
+            true,
+            &[
+                ("1001", "9", "朋友提到"),
+                ("1015", "20", ""),
+                ("1001", "4", ""),
+                ("1013", "10", "译本"),
+                ("", "", ""),
+            ],
+        ),
+        list("50002", "康德资料", true, &[("1015", "20", "")]),
+        list("50003", "别人的康德", false, &long),
+    ];
+    site.my_topics = BTreeMap::from([
+        ("publish", vec!["10"]),
+        ("reply", vec!["11"]),
+        ("likes", vec!["10", "11"]),
+    ]);
+    drop(site);
+    w
+}
+
+#[test]
+fn collected_articles_are_searched_and_listed() {
+    let w = world_with_doulists();
+    let found = w.ok(&["search", "康德", "--in", "豆列"]);
+    assert_eq!(
+        matches(&found),
+        [("20", "title"), ("10", "text"), ("30", "text")]
+    );
+    // 几个豆列都收了的，只列一次。
+    assert_eq!(found["posts"][0]["doulists"], json!(["待读", "康德资料"]));
+
+    for list in ["待读", "50001", "https://www.douban.com/doulist/50001/"] {
+        let found = w.ok(&["search", "译本", "--in", list]);
+        assert_eq!(
+            matches(&found),
+            [("20", "title"), ("10", "title")],
+            "{list}"
+        );
+    }
+    // 不写词就全部列出。
+    let all = w.ok(&["search", "--in", "豆列", "--kind", "帖子"]);
+    assert_eq!(matches(&all), [("10", "listed")]);
+    let replied = w.ok(&["search", "--in", "回复过"]);
+    assert_eq!(matches(&replied), [("11", "listed")]);
+    // 页面上只有最后回复的时间，不能当成发表时间。
+    assert_eq!(replied["posts"][0]["created_at"], "");
+    let liked = w.ok(&["search", "译本", "--in", "喜欢过", "--full"]);
+    assert_eq!(matches(&liked), [("10", "title"), ("11", "text")]);
+    let mine = w.ok(&["search", "--by", "我", "--kind", "帖子"]);
+    assert_eq!(matches(&mine), [("10", "listed")]);
+    assert_eq!(mine["posts"][0]["author"]["name"], "测试");
+
+    for args in [
+        &["search", "--in", "没有的豆列"][..],
+        &["search", "--in", "康德"],
+        &["search", "康德", "--in", "豆列", "--kind", "图书"],
+    ] {
+        w.fails(args, 2, "invalid_input");
+    }
+}
+
+#[test]
+fn a_doulist_is_shown_saved_and_turned_into_a_plan() {
+    let w = world_with_doulists();
+    let link = "https://www.douban.com/doulist/50001/";
+    let (_, body) = w.run(&["show", link]);
+    let (data, notices) = (&body["data"], body["notices"].to_string());
+    assert_eq!(data["doulist"]["name"], "待读");
+    assert_eq!(ids_in(&data["items"]), ["9", "20", "4", "10"]);
+    assert_eq!(data["items"][0]["doulist_comment"], "朋友提到");
+    assert_eq!(data["items"][0]["record"], Value::Null);
+    assert_eq!(data["items"][2]["record"]["status"], "done");
+    assert!(notices.contains("1 条"), "{notices}");
+
+    let saved = w.ok(&["show", link, "-o", "文章"]);
+    let count = saved["posts"].as_array().unwrap().len();
+    let files = std::fs::read_dir(w.path("文章")).unwrap().count();
+    assert_eq!((count, files), (2, 2));
+
+    let plan = w.ok(&["export", "--in", "待读", "-o", "plan.csv"]);
+    assert_eq!((&plan["works"], &plan["unmarked"]), (&json!(2), &json!(1)));
+    let text = std::fs::read_to_string(w.path("plan.csv")).unwrap();
+    let text = fill_status(&text, &["9"]);
+    w.plan(&text);
+    w.ok(&["import", "plan.csv", "--apply"]);
+    assert_eq!(w.live("9")["status"], "done");
+    assert_eq!(w.live("4")["comment"], "好");
+    w.fails(&["export", "--in", "康德资料"], 2, "invalid_input");
+    w.fails(
+        &["show", "https://www.douban.com/doulist/1/"],
+        2,
+        "invalid_input",
+    );
+}
+
+#[test]
+fn own_doulists_are_changed_only_with_consent() {
+    let w = world_with_doulists();
+    let lists = w.ok(&["doulist", "list"]);
+    assert_eq!(ids_in(&lists["doulists"]), ["50001", "50002", "50003"]);
+    let items = |id: &str| {
+        let site = w.site.lock().unwrap();
+        let list = site.doulists.iter().find(|d| d.id == id).unwrap();
+        let items = list.items.iter().map(|i| (i.1.clone(), i.2.clone()));
+        items.collect::<Vec<_>>()
+    };
+    let entry = |id: &str, comment: &str| (id.to_string(), comment.to_string());
+    let outcomes = |data: &Value| -> Vec<String> {
+        let rows = data["rows"].as_array().unwrap().iter();
+        rows.map(|r| r["outcome"].as_str().unwrap().to_string())
+            .collect()
+    };
+
+    let review = "https://book.douban.com/review/30/";
+    let note = "https://www.douban.com/note/20/";
+    let add = ["doulist", "add", "康德资料", "9", review, note];
+    assert_eq!(
+        outcomes(&w.ok(&add)),
+        ["planned", "planned", "unchanged"],
+        "默认只预览"
+    );
+    assert_eq!(items("50002").len(), 1);
+    let done = w.ok(&[&add[..], &["--apply"]].concat());
+    assert_eq!(outcomes(&done), ["applied", "applied", "unchanged"]);
+    assert_eq!(
+        items("50002"),
+        [entry("30", ""), entry("9", ""), entry("20", "")]
+    );
+
+    // 已经在里面的只改附言；不写附言就不动它。
+    let comment = [
+        "doulist",
+        "add",
+        "50002",
+        "9",
+        "--comment",
+        "要读",
+        "--apply",
+    ];
+    assert_eq!(outcomes(&w.ok(&comment)), ["applied"]);
+    let again = w.ok(&["doulist", "add", "50002", "9", "--apply"]);
+    assert_eq!(outcomes(&again), ["unchanged"]);
+    assert_eq!(items("50002")[1], entry("9", "要读"));
+
+    let remove = ["doulist", "remove", "50002", "9", "1"];
+    let preview = w.ok(&remove);
+    assert_eq!(outcomes(&preview), ["planned", "unchanged"]);
+    assert_eq!(preview["rows"][0]["comment_before"], "要读");
+    w.ok(&[&remove[..], &["--apply"]].concat());
+    assert_eq!(items("50002"), [entry("30", ""), entry("20", "")]);
+
+    // 写入已生效但回应丢了，读回来就知道成功了。
+    w.site.lock().unwrap().drop_replies = vec![Fault::SilentWrite];
+    let lost = w.ok(&["doulist", "add", "50002", "4", "--apply"]);
+    assert_eq!(outcomes(&lost), ["applied"]);
+
+    w.ok(&["doulist", "new", "新的", "--private"]);
+    assert_eq!(w.site.lock().unwrap().doulists.len(), 3);
+    let new = w.ok(&["doulist", "new", "新的", "--private", "--apply"]);
+    assert_eq!(new["id"], "50009");
+    assert!(w.site.lock().unwrap().doulists[3].private);
+
+    let written = w.posts().len();
+    w.fails(
+        &["doulist", "add", "50003", "9", "--apply"],
+        2,
+        "invalid_input",
+    );
+    w.fails(
+        &["doulist", "add", "50002", "777", "--apply"],
+        2,
+        "not_found",
+    );
+    w.ok(&["config", "set", "write_delete", "deny"]);
+    let (code, _) = w.run(&["doulist", "remove", "50002", "4", "--apply"]);
+    assert_ne!(code, 0);
+    assert_eq!(w.posts().len(), written);
 }

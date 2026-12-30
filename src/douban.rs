@@ -210,6 +210,16 @@ impl Douban {
         read_json(&reply)
     }
 
+    /// 网页自己的写入接口。
+    pub(crate) fn web_post(&self, path: &str, form: &[(&str, String)]) -> Result<Value> {
+        let www = &self.hosts.www;
+        let cookie = self.session()?.cookie_header();
+        let mut form = form.to_vec();
+        form.push(("ck", self.ck()?));
+        let url = format!("{www}/{path}");
+        read_json(&self.send(&url, www, false, Some(&cookie), Some(&form))?)
+    }
+
     /// 登录后看到的桌面网页。
     pub(crate) fn web_page(&self, host: &str, path: &str) -> Result<String> {
         let cookie = self.session()?.cookie_header();
@@ -534,7 +544,7 @@ fn read_json(reply: &Reply) -> Result<Value> {
     let message = json
         .as_ref()
         .and_then(|v| {
-            ["localized_message", "description", "msg", "message"]
+            ["localized_message", "description", "msg", "message", "err"]
                 .iter()
                 .find_map(|k| v[*k].as_str().filter(|s| !s.is_empty()))
         })

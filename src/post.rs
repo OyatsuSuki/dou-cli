@@ -15,14 +15,17 @@ pub enum PostKind {
     Review,
     /// 广播，包括豆瓣新版的“动态”。
     Status,
+    /// 读书笔记。没有搜索入口，只在豆列里见得到。
+    Annotation,
 }
 
 impl PostKind {
-    pub const ALL: [PostKind; 4] = [
+    pub const ALL: [PostKind; 5] = [
         PostKind::Topic,
         PostKind::Note,
         PostKind::Review,
         PostKind::Status,
+        PostKind::Annotation,
     ];
 
     pub fn as_str(self) -> &'static str {
@@ -31,6 +34,7 @@ impl PostKind {
             PostKind::Note => "note",
             PostKind::Review => "review",
             PostKind::Status => "status",
+            PostKind::Annotation => "annotation",
         }
     }
 
@@ -40,6 +44,7 @@ impl PostKind {
             PostKind::Note => "日记",
             PostKind::Review => "评论",
             PostKind::Status => "广播",
+            PostKind::Annotation => "笔记",
         }
     }
 
@@ -66,7 +71,7 @@ pub struct PostLink {
     /// 豆瓣附在搜索结果和列表链接里的来源标记。较新的帖子没有它就打不开。
     source: Option<String>,
     /// 新版“动态”与小组帖子用同一套接口。
-    is_topic: bool,
+    pub(crate) is_topic: bool,
 }
 
 impl PostLink {
@@ -82,6 +87,7 @@ impl PostLink {
             ("/status/", PostKind::Status, false),
             ("/note/", PostKind::Note, false),
             ("/review/", PostKind::Review, false),
+            ("/annotation/", PostKind::Annotation, false),
         ];
         let (kind, is_topic, rest) = paths.iter().find_map(|(prefix, kind, is_topic)| {
             Some((*kind, *is_topic, path.split_once(prefix)?.1))
@@ -125,6 +131,7 @@ impl PostLink {
             PostKind::Topic => format!("https://www.douban.com/group/topic/{id}/"),
             PostKind::Status if self.is_topic => format!("https://www.douban.com/topic/{id}/"),
             PostKind::Note => format!("https://www.douban.com/note/{id}/"),
+            PostKind::Annotation => format!("https://book.douban.com/annotation/{id}/"),
             // 豆瓣会转到所属的图书、电影等站点。
             PostKind::Review => format!("https://www.douban.com/review/{id}/"),
             // 广播的地址里有作者的 ID，没有时用豆瓣 App 分享的写法，它会转过去。
@@ -167,6 +174,9 @@ pub struct Post {
     pub replies: u64,
     /// 豆瓣给出的摘要，可能为空。
     pub excerpt: String,
+    /// 在哪些豆列里找到的。
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub doulists: Vec<String>,
 }
 
 impl Post {
@@ -183,6 +193,7 @@ impl Post {
             likes: 0,
             replies: 0,
             excerpt: String::new(),
+            doulists: Vec::new(),
         })
     }
 
@@ -203,6 +214,11 @@ impl Post {
         fill(&mut self.created_at, other.created_at);
         if other.excerpt.len() > self.excerpt.len() {
             self.excerpt = other.excerpt;
+        }
+        for doulist in other.doulists {
+            if !self.doulists.contains(&doulist) {
+                self.doulists.push(doulist);
+            }
         }
         self.likes = self.likes.max(other.likes);
         self.replies = self.replies.max(other.replies);
@@ -227,6 +243,14 @@ pub struct Query {
 }
 
 impl Query {
+    /// 不找特定的词，列出范围内的全部内容。
+    pub fn everything() -> Self {
+        Query {
+            text: String::new(),
+            terms: Vec::new(),
+        }
+    }
+
     /// 空格隔开的每个词都要出现；引号里的内容即使有空格也要原样出现。
     pub fn parse(text: &str) -> Result<Self> {
         let mut terms = Vec::new();
@@ -309,6 +333,8 @@ fn normalize(text: &str) -> String {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Match {
+    /// 没有指定要找的词。
+    Listed,
     Title,
     Text,
     /// 标题和摘要里没有全部的词，还没有读过正文。
@@ -318,6 +344,7 @@ pub enum Match {
 impl Match {
     pub fn label(self) -> &'static str {
         match self {
+            Match::Listed => "",
             Match::Title => "标题",
             Match::Text => "正文",
             Match::Unchecked => "未核对",
@@ -340,7 +367,9 @@ pub struct Found {
 impl Found {
     fn new(post: Post, query: &Query) -> Self {
         let all = format!("{}\n{}", post.title, post.excerpt);
-        let matched = if query.all_in(&post.title) {
+        let matched = if query.terms.is_empty() {
+            Match::Listed
+        } else if query.all_in(&post.title) {
             Match::Title
         } else if query.all_in(&all) {
             Match::Text
@@ -390,13 +419,16 @@ pub fn merge(posts: Vec<Post>, query: &Query) -> Vec<Found> {
     found.collect()
 }
 
-/// 核对上的总在前面；没核对上的按沾边的程度和豆瓣给出的次序排。
+/// 核对上的总在前面；没核对上的按沾边的程度和豆瓣给出的次序排。没有指定词时保持原来的次序。
 pub fn rank(found: &mut [Found], sort: Sort) {
     let likes = |f: &Found| f.post.likes + f.post.replies;
     let unchecked = |f: &Found| f.matched == Match::Unchecked;
     match sort {
         Sort::Match => found.sort_by_key(|f| {
-            let popularity = if unchecked(f) { 0 } else { likes(f) };
+            let popularity = match f.matched {
+                Match::Title | Match::Text => likes(f),
+                Match::Listed | Match::Unchecked => 0,
+            };
             (f.matched, Reverse(f.words), Reverse(popularity))
         }),
         Sort::Time => {

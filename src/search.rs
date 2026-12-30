@@ -3,6 +3,7 @@
 
 use crate::cli::SearchArgs;
 use crate::output::{Output, describe_state, list_records, new_table, work_url};
+use crate::posts::is_me;
 use crate::{App, check_overwrite};
 use dou_cli::douban::Douban;
 use dou_cli::error::{Error, Result, invalid};
@@ -252,8 +253,13 @@ fn wanted(args: &SearchArgs) -> Result<Wanted> {
     if posts.is_empty() && works.is_empty() {
         if !args.group.is_empty() {
             posts = vec![PostKind::Topic];
+        } else if !args.r#in.is_empty() {
+            posts = PostKind::ALL.to_vec();
         } else if args.by.is_some() {
             posts = vec![PostKind::Note, PostKind::Review, PostKind::Status];
+            if args.by.as_deref().is_some_and(is_me) {
+                posts.push(PostKind::Topic);
+            }
         } else if args.about.is_some() {
             posts = vec![PostKind::Review];
         }
@@ -270,6 +276,11 @@ fn wanted(args: &SearchArgs) -> Result<Wanted> {
         return Ok(Wanted::Posts(posts));
     }
 
+    if !args.r#in.is_empty() {
+        return invalid(
+            "--in 只用于查找文章。豆列里的作品用 dou show <豆列链接> 查看，或 dou export --in <豆列> 导出",
+        );
+    }
     if !args.group.is_empty() || args.by.is_some() || args.about.is_some() {
         return invalid(
             "--group、--by 和 --about 只用于查找文章，--kind 应为 帖子、日记、评论 或 广播",

@@ -21,7 +21,7 @@ pub struct Cli {
 pub enum Command {
     /// 在豆瓣上查找作品，或查找小组帖子、日记、评论和广播
     Search(SearchArgs),
-    /// 查看一个作品的信息和你的记录，或读一篇帖子、日记、评论、广播的全文
+    /// 查看一个作品的信息和你的记录、一篇文章的全文，或一个豆列的内容
     Show(ShowArgs),
     /// 查询本地记录
     List {
@@ -79,6 +79,9 @@ pub enum Command {
     },
     /// 把本地记录导出成可以填写的修改清单（.xlsx 或 .csv），或备份（.json）
     Export {
+        /// 导出这个豆列里的作品，而不是本地记录：豆列链接或 ID，或者你的豆列的名字
+        #[arg(long, conflicts_with_all = ["status", "tag", "untagged", "query", "marked_before", "marked_after", "creator", "publisher", "rating", "min_rating", "commented", "uncommented"])]
+        r#in: Option<String>,
         #[command(flatten)]
         filter: FilterArgs,
         #[command(flatten)]
@@ -108,6 +111,9 @@ pub enum Command {
         #[arg(long, default_value_t = 50)]
         limit: usize,
     },
+    /// 列出和修改豆列
+    #[command(subcommand)]
+    Doulist(DoulistCommand),
     /// 管理标签表，用批准过的标签归类
     #[command(subcommand)]
     Tag(TagCommand),
@@ -143,6 +149,47 @@ pub enum Command {
         #[arg(long, hide = true)]
         background: bool,
     },
+}
+
+#[derive(Subcommand)]
+pub enum DoulistCommand {
+    /// 列出你创建和关注的豆列
+    List,
+    /// 新建豆列
+    New {
+        name: String,
+        /// 仅自己可见
+        #[arg(long)]
+        private: bool,
+        #[command(flatten)]
+        write: WriteArgs,
+    },
+    /// 把作品或文章加进自己的豆列，不发广播。已经在里面的，只更新附言
+    Add {
+        #[command(flatten)]
+        items: DoulistItemArgs,
+        /// 附言
+        #[arg(long)]
+        comment: Option<String>,
+        #[command(flatten)]
+        write: WriteArgs,
+    },
+    /// 从自己的豆列里移除
+    Remove {
+        #[command(flatten)]
+        items: DoulistItemArgs,
+        #[command(flatten)]
+        write: WriteArgs,
+    },
+}
+
+#[derive(Args)]
+pub struct DoulistItemArgs {
+    /// 自己的豆列：链接、ID 或名字
+    pub doulist: String,
+    /// 作品 ID、ISBN 或链接，或者文章的完整链接，可以写多个
+    #[arg(required = true)]
+    pub targets: Vec<String>,
 }
 
 #[derive(Subcommand)]
@@ -194,7 +241,7 @@ pub enum ConfigCommand {
 
 #[derive(Args)]
 pub struct ShowArgs {
-    /// 作品 ID、ISBN 或豆瓣链接。文章用搜索结果里的完整链接，可以写多个；链接里有问号，要加引号
+    /// 作品 ID、ISBN 或豆瓣链接，或者豆列链接。文章用搜索结果里的完整链接，可以写多个；链接里有问号，要加引号
     #[arg(required = true)]
     pub targets: Vec<String>,
     /// 附上豆瓣返回的原始记录和标记表单，用于排查问题
@@ -203,7 +250,7 @@ pub struct ShowArgs {
     /// 读文章时附上回复
     #[arg(long)]
     pub replies: bool,
-    /// 把每篇文章存成这个目录里的一个 Markdown 文件，不再显示全文
+    /// 把每篇文章（或豆列里的每篇文章）存成这个目录里的一个 Markdown 文件，不再显示全文
     #[arg(short, long)]
     pub output: Option<PathBuf>,
     /// 覆盖已有文件
@@ -215,22 +262,26 @@ pub struct ShowArgs {
 pub struct SearchArgs {
     /// 找作品：标题、作者、译者、导演等或它们的组合，也可以是 ISBN、IMDb 编号（tt 开头）或豆瓣链接。
     /// 找文章：空格隔开的每个词都要出现，引号里的内容要原样出现
-    #[arg(required_unless_present = "from")]
+    #[arg(required_unless_present_any = ["from", "in", "by"])]
     pub query: Vec<String>,
     /// 找哪一类。作品：book、movie、tv、music、game，或 图书、影视、音乐、游戏，电影和剧集总是一起找。
-    /// 文章：topic、note、review、status，或 帖子、日记、评论、广播，可以选几种；community 或 社区 是这四种。
-    /// 省略时按其他参数判断：--group 找帖子，--by 找日记、评论和广播，--about 找评论，“看过”找影视，否则找图书
+    /// 文章：topic、note、review、status，或 帖子、日记、评论、广播，可以选几种；community 或 社区 是全部。
+    /// 省略时按其他参数判断：--in 不限种类，--group 找帖子，--by 找日记、评论和广播，--about 找评论，“看过”找影视，否则找图书
     #[arg(long, value_delimiter = ',')]
     pub kind: Vec<String>,
     /// 只在这个小组里找帖子：小组链接或 ID，或者你加入的小组的名字。可重复
     #[arg(long, conflicts_with = "from")]
     pub group: Vec<String>,
-    /// 只找这个人写的：对方主页的链接或 ID
+    /// 只找这个人写的：对方主页的链接或 ID；“我”是自己，包括在小组里发过的帖子
     #[arg(long, conflicts_with = "from")]
     pub by: Option<String>,
     /// 只找这个作品的长篇评论：作品 ID、ISBN 或链接
     #[arg(long, conflicts_with_all = ["from", "group", "by"])]
     pub about: Option<String>,
+    /// 只在这些地方收着的文章里找：豆列（你创建和关注的全部豆列）、回复过、喜欢过（小组帖子），
+    /// 或一个豆列的链接、ID 或名字。可重复；不写要找的词就全部列出
+    #[arg(long, conflicts_with_all = ["from", "group", "by", "about"])]
+    pub r#in: Vec<String>,
     /// 找文章时，标题和摘要里没有要找的词的，再读正文核对。最多读 30 篇，或用 --full=100 指定
     #[arg(long, conflicts_with = "from", num_args = 0..=1, require_equals = true, default_missing_value = "30")]
     pub full: Option<usize>,

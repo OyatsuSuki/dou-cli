@@ -2,6 +2,7 @@ pub mod apply;
 pub mod community;
 pub mod config;
 pub mod douban;
+pub mod doulist;
 pub mod error;
 pub mod html;
 pub mod login;
