@@ -2509,7 +2509,18 @@ fn every_kind_is_synced_filtered_and_counted() {
     assert_eq!(ids(&w.ok(&["list", "--kind", "影视"])), ["52", "51"]);
     assert_eq!(ids(&w.ok(&["list", "--kind", "tv,game"])), ["71", "52"]);
     assert_eq!(ids(&w.ok(&["list", "--status", "想看"])), ["51"]);
+    assert_eq!(ids(&w.ok(&["list", "--status", "想看,在看"])), ["52", "51"]);
+    assert_eq!(
+        ids(&w.ok(&["list", "--status", "done,doing"])),
+        ["4", "61", "52"]
+    );
+    assert_eq!(
+        ids(&w.ok(&["list", "--status", "done", "--status", "doing"])),
+        ["4", "61", "52"]
+    );
+    assert_eq!(w.ok(&["stats", "--status", "done,doing"])["records"], 3);
     assert_eq!(w.ok(&["list", "--status", "wish"])["total"], 5);
+    w.fails(&["list", "--status", "done,未知"], 2, "invalid_input");
     assert_eq!(ids(&w.ok(&["list", "--creator", "team"])), ["71"]);
     assert_eq!(ids(&w.ok(&["list", "--query", "某演员"])), ["52", "51"]);
     w.fails(&["list", "--kind", "电台"], 2, "invalid_input");

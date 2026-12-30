@@ -392,7 +392,13 @@ impl App {
         let mut records: Vec<Record> = Vec::new();
         let mut has_more = false;
         for (section, kinds) in sections(&filter.kinds) {
-            let wanted = |s: &Status| filter.status.is_none_or(|w| w.status == *s);
+            let wanted = |s: &Status| {
+                filter.statuses.is_empty()
+                    || filter
+                        .statuses
+                        .iter()
+                        .any(|w| w.status == *s && kinds.iter().any(|k| w.fits(*k)))
+            };
             for status in Status::ALL.into_iter().filter(wanted) {
                 let (mut start, mut found) = (0, 0);
                 loop {
@@ -668,12 +674,15 @@ impl App {
             let text = serde_json::to_string_pretty(&records)?;
             self.save(output, "", |_| Ok(text.into_bytes()))?
         } else {
-            let status = filter
+            let statuses: Vec<StatusWord> = filter
                 .status
-                .as_deref()
-                .map(StatusWord::parse)
-                .transpose()?;
-            let name = status.map_or("all", |s| s.status.as_str());
+                .iter()
+                .map(|s| StatusWord::parse(s))
+                .collect::<Result<_>>()?;
+            let name = match statuses.as_slice() {
+                [only] => only.status.as_str(),
+                _ => "all",
+            };
             let rows: Vec<Cells> = if person.is_me {
                 records.iter().map(plan::record_cells).collect()
             } else {
@@ -1335,7 +1344,11 @@ fn record_filter(args: &FilterArgs) -> Result<Filter> {
     }
     Ok(Filter {
         kinds: args.kinds.parse()?,
-        status: args.status.as_deref().map(StatusWord::parse).transpose()?,
+        statuses: args
+            .status
+            .iter()
+            .map(|s| StatusWord::parse(s))
+            .collect::<Result<_>>()?,
         tag: args.tag.clone(),
         untagged: args.untagged,
         query: args.query.clone(),

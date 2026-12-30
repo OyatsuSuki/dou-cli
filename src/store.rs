@@ -590,7 +590,8 @@ fn from_json(row: &Row, index: usize) -> rusqlite::Result<Option<EditState>> {
 pub struct Filter {
     /// 为空时不限类型。
     pub kinds: Vec<WorkKind>,
-    pub status: Option<StatusWord>,
+    /// 为空时不限状态。
+    pub statuses: Vec<StatusWord>,
     pub tag: Option<String>,
     pub untagged: bool,
     pub query: Option<String>,
@@ -613,7 +614,11 @@ impl Filter {
         };
         let day = r.marked_at.as_deref().and_then(|t| t.get(..10));
         (self.kinds.is_empty() || self.kinds.contains(&r.kind))
-            && (self.status).is_none_or(|s| s.status == r.state.status && s.fits(r.kind))
+            && (self.statuses.is_empty()
+                || self
+                    .statuses
+                    .iter()
+                    .any(|s| s.status == r.state.status && s.fits(r.kind)))
             && self.tag.as_ref().is_none_or(|t| r.state.tags.contains(t))
             && (!self.untagged || r.state.tags.is_empty())
             && self
