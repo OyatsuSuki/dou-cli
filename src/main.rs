@@ -3,6 +3,7 @@ mod cli;
 mod create;
 mod doulists;
 mod lists;
+mod manage;
 mod objects;
 mod output;
 mod posts;
@@ -140,6 +141,9 @@ fn dispatch(app: &mut App, command: Command) -> Result<Output> {
             effects,
         } => app.set(&targets, edit, &write, &effects),
         Command::Delete { targets, write } => {
+            if let Some(own) = app.owned(&targets)? {
+                return app.delete_own(own, &write);
+            }
             let changes = app
                 .resolve(&targets)?
                 .iter()
@@ -881,6 +885,15 @@ impl App {
         write: &WriteArgs,
         effects: &EffectArgs,
     ) -> Result<Output> {
+        if let Some(own) = self.owned(targets)? {
+            let [one] = &own[..] else {
+                return invalid("自己的文章和豆列一次只能修改一个");
+            };
+            return self.edit_own(one, edit, effects, write);
+        }
+        if edit.title.is_some() || edit.about.is_some() || edit.file.is_some() {
+            return invalid("--title、--about 和 --file 只用于自己的文章和豆列，不能修改作品");
+        }
         let patch = Patch {
             status: edit.status.as_deref().map(StatusWord::parse).transpose()?,
             rating: edit.rating.as_deref().map(plan::parse_rating).transpose()?,
@@ -1094,12 +1107,13 @@ impl App {
             let row = [&w.batch, &w.at, &w.id, &w.title, &w.outcome, &change].map(Clone::clone);
             writes.push((w.at.clone(), row, json!(w)));
         }
-        // 关注、赞、回复和发表没有作品 ID。
+        // 关注、赞、发表和修改文章等没有作品 ID。
         for a in store.actions(batch)?.iter().filter(|_| id.is_none()) {
             let mut a = a.clone();
             // 发表的内容可能很长，看单独一个批次时才给全文。
             if batch.is_none() {
                 a.text = actions::shorten(&a.text);
+                a.before = None;
             }
             let change = match a.text.as_str() {
                 "" => a.action.label().to_string(),
@@ -1439,8 +1453,8 @@ fn first_time_notice(key: &str) -> String {
     let what = match key {
         "write_single" => "单条修改",
         "write_batch" => "批量修改和撤销",
-        "write_publish" => "回复和发表",
-        _ => "删除记录",
+        "write_publish" => "回复、发表和修改文章",
+        _ => "删除",
     };
     format!(
         "首次使用{what}：默认只预览，加 --apply 才写入豆瓣。可以改成直接写入（dou config set {key} apply）\

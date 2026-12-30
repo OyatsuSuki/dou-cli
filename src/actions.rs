@@ -1,4 +1,4 @@
-//! 关注、赞和回复，以及撤销发出的内容：预览、执行、读回核对，并记入历史。
+//! 关注、赞和回复，以及撤销：预览、执行、读回核对，并记入历史。
 
 use crate::App;
 use crate::cli::WriteArgs;
@@ -15,7 +15,7 @@ use serde_json::json;
 use std::io::Read;
 
 /// 一次最多关注或赞多少个，免得被豆瓣当成机器人。
-const MAX_TARGETS: usize = 20;
+pub const MAX_TARGETS: usize = 20;
 
 /// 申请加入小组时，网页允许的理由长度。
 const MAX_REASON: usize = 100;
@@ -443,11 +443,20 @@ impl App {
             Action::Like => (Verb::Like, true),
             Action::Unlike => (Verb::Like, false),
             Action::Reply | Action::Publish | Action::SaveDraft | Action::Reshare => {
-                return self.delete_own(first, write);
+                let Some(own) = Own::parse(&first.result) else {
+                    return invalid(format!(
+                        "当时没有得到新内容的链接，请到网页上查看并删除。{}",
+                        first.url
+                    ));
+                };
+                return self.delete_own(vec![own], write);
             }
             Action::DeleteReply | Action::Delete => {
-                return invalid("删掉的内容不能恢复。原文还在 dou history 里，可以重新发表");
+                return invalid(
+                    "删掉的内容不能恢复。文字还在 dou history --batch 里，可以重新发表；豆列的条目在当时存下的文件里",
+                );
             }
+            Action::Edit => return self.restore(first, write),
             Action::Mail => return invalid("豆邮发出后不能撤回"),
         };
         self.engage_as("write_batch", verb, &urls, cancel, None, write)
@@ -494,9 +503,10 @@ impl App {
     pub fn refuse_repeat(&self, new: &ActionLog) -> Result<()> {
         let earlier = self.store()?.actions(None)?;
         let is_deleted = |sent: &ActionLog| {
+            let own = Own::parse(&sent.result);
             earlier.iter().any(|a| {
                 matches!(a.action, Action::DeleteReply | Action::Delete)
-                    && a.url == sent.result
+                    && Own::parse(&a.url).map(|own| own.key()) == own.as_ref().map(Own::key)
                     && a.outcome == "applied"
             })
         };
@@ -514,72 +524,6 @@ impl App {
                 sent.batch
             )),
         }
-    }
-
-    fn delete_own(&self, sent: &ActionLog, write: &WriteArgs) -> Result<Output> {
-        let Some(own) = Own::parse(&sent.result) else {
-            return invalid(format!(
-                "当时没有得到新内容的链接，请到网页上查看并删除。{}",
-                sent.url
-            ));
-        };
-        let (what, action) = match &own {
-            Own::Reply(..) => ("回复", Action::DeleteReply),
-            Own::Draft(_) => ("草稿", Action::Delete),
-            Own::Post(_) => ("发表的内容", Action::Delete),
-        };
-        let (apply, notices) = self.may_write("write_delete", write)?;
-        let douban = self.douban()?;
-        let is_there = douban.is_there(&own)?;
-        let mut outcome = if is_there {
-            Outcome::Planned
-        } else {
-            Outcome::Unchanged
-        };
-        let mut data = json!({
-            "applied": apply, "action": action.as_str(),
-            "title": sent.title, "text": sent.text, "url": sent.result,
-        });
-        if apply && is_there {
-            let store = self.store()?;
-            let batch = new_batch();
-            let seq = store.begin_action(&ActionLog {
-                batch: batch.clone(),
-                action,
-                url: sent.result.clone(),
-                title: sent.title.clone(),
-                text: sent.text.clone(),
-                ..ActionLog::default()
-            })?;
-            let deleted = douban.delete_own(&own);
-            let error = deleted.as_ref().err().map(ToString::to_string);
-            outcome = match douban.is_there(&own) {
-                Ok(false) => Outcome::Applied,
-                _ if deleted.is_err() => Outcome::Failed,
-                _ => Outcome::Unverified,
-            };
-            store.finish_action(seq, outcome, "", error.as_deref())?;
-            data["batch"] = json!(batch);
-            data["error"] = json!(error.filter(|_| outcome != Outcome::Applied));
-        }
-        data["outcome"] = json!(outcome);
-        let mut out: Output = data.into();
-        let said = shorten(match sent.action {
-            Action::Publish | Action::SaveDraft if !sent.title.is_empty() => &sent.title,
-            _ => &sent.text,
-        });
-        out.text = Some(match outcome {
-            Outcome::Planned => format!("将删除{what}：{said}"),
-            Outcome::Unchanged => format!("{what}已经不在了"),
-            Outcome::Applied => format!("已删除{what}：{said}"),
-            _ => format!("没能确认{what}已经删除，请查看：{}", sent.result),
-        });
-        out.exit = match outcome {
-            Outcome::Failed | Outcome::Unverified => 5,
-            _ => 0,
-        };
-        out.notices = notices;
-        Ok(out)
     }
 }
 
@@ -621,7 +565,7 @@ pub fn written(text: &str) -> Result<String> {
 pub const NOT_SHOWN: &str = "豆瓣接受了请求，但读回来看不到，可能在审核。请不要重发";
 
 /// 断网或回应读不懂时，不知道豆瓣有没有收到。
-fn unsure(e: &Error) -> String {
+pub fn unsure(e: &Error) -> String {
     format!("{e}。不知道豆瓣有没有收到，请先打开网页查看，不要直接重发")
 }
 

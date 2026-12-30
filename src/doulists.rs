@@ -17,7 +17,7 @@ use serde_json::{Value, json};
 use std::collections::BTreeMap;
 
 /// 网页输入框的上限。
-const MAX_NAME: usize = 40;
+pub const MAX_NAME: usize = 40;
 
 /// 对一个条目的改动。
 pub enum Edit {

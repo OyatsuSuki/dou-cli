@@ -303,7 +303,7 @@ pub struct Reply {
 }
 
 /// 网页接口用 200 返回的拒绝。
-fn refused(reply: &Value, is_refused: bool) -> Result<()> {
+pub(crate) fn refused(reply: &Value, is_refused: bool) -> Result<()> {
     if !is_refused {
         return Ok(());
     }

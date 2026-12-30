@@ -167,7 +167,7 @@ fn new_lines(out: &mut String, count: usize) {
     }
 }
 
-fn attribute(tag: &str, name: &str) -> Option<String> {
+pub(crate) fn attribute(tag: &str, name: &str) -> Option<String> {
     ['"', '\''].iter().find_map(|quote| {
         let value = between(tag, &format!(" {name}={quote}"), &quote.to_string())?;
         Some(unescape(value))

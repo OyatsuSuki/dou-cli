@@ -5,6 +5,7 @@ use crate::post::{Article, PostKind};
 use crate::tagging::{Details, Tag};
 use rusqlite::{Connection, OptionalExtension, Row, params};
 use serde::Serialize;
+use serde_json::Value;
 use std::collections::HashMap;
 use std::path::Path;
 
@@ -54,6 +55,14 @@ PRAGMA user_version = 2;
 COMMIT;
 ";
 
+/// 第 3 版起记录修改之前的内容。
+const ADD_ACTION_BEFORE: &str = "
+BEGIN;
+ALTER TABLE actions ADD COLUMN before TEXT;
+PRAGMA user_version = 3;
+COMMIT;
+";
+
 pub struct Store {
     db: Connection,
 }
@@ -74,7 +83,7 @@ pub struct WriteLog {
     pub marked_at_after: Option<String>,
 }
 
-/// 标记以外的改动：关注、赞、回复和发表。
+/// 标记以外的改动：关注、赞、回复、发表、修改和删除。
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Action {
@@ -89,12 +98,14 @@ pub enum Action {
     Publish,
     SaveDraft,
     Reshare,
-    /// 删除自己发表的内容或草稿。
+    /// 删除自己的文章、草稿或豆列。
     Delete,
+    /// 修改自己的文章或豆列。
+    Edit,
 }
 
 impl Action {
-    const ALL: [(Self, &str, &str); 11] = [
+    const ALL: [(Self, &str, &str); 12] = [
         (Action::Follow, "follow", "关注"),
         (Action::Unfollow, "unfollow", "取消关注"),
         (Action::Like, "like", "赞"),
@@ -106,6 +117,7 @@ impl Action {
         (Action::SaveDraft, "save_draft", "存草稿"),
         (Action::Reshare, "reshare", "转发"),
         (Action::Delete, "delete", "删除"),
+        (Action::Edit, "edit", "修改"),
     ];
 
     pub fn as_str(self) -> &'static str {
@@ -132,6 +144,9 @@ pub struct ActionLog {
     /// 新回复或新内容的链接。
     #[serde(skip_serializing_if = "String::is_empty")]
     pub result: String,
+    /// 修改之前的内容，撤销时写回。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub before: Option<Value>,
     pub outcome: String,
     pub error: Option<String>,
 }
@@ -158,6 +173,9 @@ impl Store {
         let version: i64 = db.query_row("PRAGMA user_version", [], |r| r.get(0))?;
         if version < 2 {
             db.execute_batch(ADD_ACTORS_AND_GENRES)?;
+        }
+        if version < 3 {
+            db.execute_batch(ADD_ACTION_BEFORE)?;
         }
         Ok(Self { db })
     }
@@ -384,15 +402,16 @@ impl Store {
     /// 在提交前记下，返回日志编号。时间由这里填写。
     pub fn begin_action(&self, log: &ActionLog) -> Result<i64> {
         self.db.execute(
-            "INSERT INTO actions (batch, at, action, url, title, text, result, outcome)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, '', 'started')",
+            "INSERT INTO actions (batch, at, action, url, title, text, before, result, outcome)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, '', 'started')",
             params![
                 log.batch,
                 now(),
                 log.action.as_str(),
                 log.url,
                 log.title,
-                log.text
+                log.text,
+                log.before.as_ref().map(Value::to_string),
             ],
         )?;
         Ok(self.db.last_insert_rowid())
@@ -415,11 +434,12 @@ impl Store {
     /// 关注、赞、回复和发表的日志，新的在前。
     pub fn actions(&self, batch: Option<&str>) -> Result<Vec<ActionLog>> {
         let mut query = self.db.prepare(
-            "SELECT batch, at, action, url, title, text, result, outcome, error
+            "SELECT batch, at, action, url, title, text, result, outcome, error, before
              FROM actions WHERE ?1 IS NULL OR batch = ?1 ORDER BY seq DESC",
         )?;
         let rows = query.query_map(params![batch], |row| {
             let name: String = row.get(2)?;
+            let before: Option<String> = row.get(9)?;
             let action = Action::ALL.iter().find(|(_, n, _)| *n == name);
             Ok(ActionLog {
                 batch: row.get(0)?,
@@ -431,6 +451,7 @@ impl Store {
                 result: row.get(6)?,
                 outcome: row.get(7)?,
                 error: row.get(8)?,
+                before: before.and_then(|b| serde_json::from_str(&b).ok()),
             })
         })?;
         Ok(rows.collect::<rusqlite::Result<_>>()?)

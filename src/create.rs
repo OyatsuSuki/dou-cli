@@ -15,7 +15,7 @@ use dou_cli::store::{Action, ActionLog};
 use serde_json::json;
 
 /// 豆瓣要求长评至少写这么多字。
-const MIN_REVIEW: usize = 140;
+pub const MIN_REVIEW: usize = 140;
 
 /// 转发时网页允许的字数。
 const MAX_RESHARE: usize = 350;
@@ -46,7 +46,7 @@ impl Written {
 }
 
 /// 读取要发表的 Markdown 文件，`-` 表示标准输入。
-fn read_article(file: &str) -> Result<String> {
+pub fn read_article(file: &str) -> Result<String> {
     if file == "-" {
         return written(file);
     }

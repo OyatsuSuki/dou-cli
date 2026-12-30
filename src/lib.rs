@@ -15,6 +15,7 @@ pub mod people;
 pub mod plan;
 pub mod post;
 pub mod publish;
+pub mod revise;
 pub mod richtext;
 pub mod session;
 pub mod stats;

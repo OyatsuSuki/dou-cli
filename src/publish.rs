@@ -1,10 +1,11 @@
 //! 发表日记、广播、帖子和长评，转发，存草稿，以及删除。接口取自豆瓣网页自己的脚本。
 
 use crate::douban::{Douban, text};
+use crate::doulist::doulist_id;
 use crate::engage::Target;
-use crate::error::{Error, Result};
+use crate::error::{Error, Result, invalid};
 use crate::model::WorkKind;
-use crate::post::PostLink;
+use crate::post::{PostKind, PostLink};
 use crate::richtext::RichText;
 use serde_json::{Value, json};
 
@@ -36,12 +37,13 @@ pub struct Piece {
     pub broadcast: bool,
 }
 
-/// 用户自己发出、可以删除的东西。
+/// 用户自己在豆瓣上的、可以删除的东西，不包括对作品的记录。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Own {
     Post(PostLink),
     Reply(PostLink, String),
     Draft(String),
+    Doulist(String),
 }
 
 impl Own {
@@ -50,10 +52,23 @@ impl Own {
             let id: String = tail.chars().take_while(char::is_ascii_digit).collect();
             return (!id.is_empty()).then_some(Own::Draft(id));
         }
+        if let Some(id) = doulist_id(url) {
+            return Some(Own::Doulist(id.into()));
+        }
         match Target::parse(url)? {
             Target::Post(link) => Some(Own::Post(link)),
             Target::Reply(link, id) => Some(Own::Reply(link, id)),
             _ => None,
+        }
+    }
+
+    /// 同一个东西的链接有时带来源标记，有时不带，比较时用这个。
+    pub fn key(&self) -> String {
+        match self {
+            Own::Post(link) => link.api_path(),
+            Own::Reply(link, id) => format!("{}#{id}", link.api_path()),
+            Own::Draft(id) => format!("dwarf/{id}"),
+            Own::Doulist(id) => format!("doulist/{id}"),
         }
     }
 }
@@ -179,6 +194,16 @@ impl Douban {
         })
     }
 
+    /// 草稿的标题和正文。
+    pub fn draft(&self, id: &str) -> Result<(String, String)> {
+        let draft = self.api(&format!("dwarf/{id}"), None)?;
+        let props: Value =
+            serde_json::from_str(&text(&draft["draft_props"])).unwrap_or(Value::Null);
+        let blocks = props["content"]["blocks"].as_array().into_iter().flatten();
+        let lines: Vec<_> = blocks.map(|b| text(&b["text"])).collect();
+        Ok((text(&props["title"]), lines.join("\n")))
+    }
+
     /// 我的一篇内容是否仅自己可见；豆瓣没有说明时为 `None`。
     pub fn is_private(&self, link: &PostLink) -> Result<Option<bool>> {
         let found = self.api(&format!("{}?{}", link.api_path(), link.api_query()), None)?;
@@ -195,6 +220,13 @@ impl Douban {
             Own::Post(link) => format!("{}?{}", link.api_path(), link.api_query()),
             Own::Reply(link, id) => return Ok(self.reply_to(link, id)?.is_some()),
             Own::Draft(id) => format!("dwarf/{id}"),
+            Own::Doulist(id) => {
+                return match self.web_page(&self.hosts.www, &format!("doulist/{id}/")) {
+                    Ok(_) => Ok(true),
+                    Err(Error::Api { status: 404, .. }) => Ok(false),
+                    Err(e) => Err(e),
+                };
+            }
         };
         match self.api(&path, None) {
             Ok(_) => Ok(true),
@@ -208,6 +240,9 @@ impl Douban {
             Own::Post(link) => link,
             Own::Reply(link, id) => return self.delete_reply(link, id),
             Own::Draft(id) => return self.api_delete(&format!("dwarf/{id}")),
+            Own::Doulist(id) => {
+                return self.submit(&self.hosts.www, &format!("doulist/{id}/remove"));
+            }
         };
         let id = &link.id;
         match link.section() {
@@ -221,10 +256,11 @@ impl Douban {
                 .map(drop),
             // 长评在图书、电影等站点上，主站会转过去，所以用它自己的地址。
             "review" => {
-                let review = self.api(&link.api_path(), None)?;
-                let kind = WorkKind::from_douban(&text(&review["subject"]["type"]))
-                    .ok_or_else(|| Error::Parse("不知道这篇评论属于哪类作品".into()))?;
+                let kind = self.kind_of_review(link)?;
                 self.submit(self.hosts.of_kind(kind), &format!("review/{id}/remove"))
+            }
+            _ if link.kind == PostKind::Annotation => {
+                invalid("读书笔记不能用 dou 删除，请到网页上删除")
             }
             section => self.submit(&self.hosts.www, &format!("{section}/{id}/remove")),
         }
@@ -232,7 +268,7 @@ impl Douban {
 }
 
 /// 发表长评的接口用 200 返回各项错误。
-fn refused_review(reply: &Value) -> Result<()> {
+pub(crate) fn refused_review(reply: &Value) -> Result<()> {
     let Some(errors) = reply["errors"].as_object().filter(|e| !e.is_empty()) else {
         return Ok(());
     };

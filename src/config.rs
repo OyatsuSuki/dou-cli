@@ -54,7 +54,7 @@ pub const KEYS: &[Key] = &[
         name: "write_delete",
         default: "preview",
         kind: WRITE,
-        help: "删除记录（dou delete）、从豆列移除（dou remove），或撤销自己的回复，取值含义同上",
+        help: "删除记录或自己的文章、回复、豆列（dou delete），从豆列移除（dou remove），或撤销发出的内容，取值含义同上",
     },
     Key {
         name: "write_publish",

@@ -44,9 +44,9 @@ pub enum Command {
         #[arg(long, default_value_t = 1)]
         min_count: usize,
     },
-    /// 新增或修改记录，没有指定的字段保持不变
+    /// 新增或修改记录，或修改自己的一篇文章、一个豆列。没有指定的字段保持不变
     Set {
-        /// 作品 ID、ISBN 或豆瓣链接，可以写多个
+        /// 作品 ID、ISBN 或豆瓣链接，可以写多个；自己的文章或豆列写链接，一次一个
         #[arg(required = true)]
         targets: Vec<String>,
         #[command(flatten)]
@@ -56,9 +56,10 @@ pub enum Command {
         #[command(flatten)]
         effects: EffectArgs,
     },
-    /// 删除记录
+    /// 删除记录，或自己的文章、回复、草稿和豆列。后几种删掉就不能恢复，一次最多 20 个
     Delete {
-        /// 作品 ID、ISBN 或豆瓣链接，可以写多个
+        /// 作品 ID、ISBN 或豆瓣链接，删除的是记录；文章、回复、草稿或豆列的链接，删除的是它们本身。
+        /// 可以写多个，记录要和其他的分开
         #[arg(required = true)]
         targets: Vec<String>,
         #[command(flatten)]
@@ -670,6 +671,30 @@ pub struct EditArgs {
     /// 读完、看完、听完或玩过的日期，例如 2019-05；目前只存本地
     #[arg(long, visible_alias = "read-date")]
     pub done_date: Option<String>,
+    /// 文章的标题，或豆列的名字
+    #[arg(long)]
+    pub title: Option<String>,
+    /// 用这个 Markdown 文件换掉文章的全部正文，- 表示从标准输入读取
+    #[arg(long, value_name = "FILE")]
+    pub file: Option<String>,
+    /// 豆列的介绍；空字符串表示清空
+    #[arg(long, allow_hyphen_values = true)]
+    pub about: Option<String>,
+}
+
+impl EditArgs {
+    /// 写了只有记录才有的项。
+    pub fn is_for_records(&self) -> bool {
+        [
+            &self.status,
+            &self.rating,
+            &self.comment,
+            &self.tags,
+            &self.done_date,
+        ]
+        .iter()
+        .any(|field| field.is_some())
+    }
 }
 
 #[derive(Args)]
@@ -682,7 +707,7 @@ pub struct WriteArgs {
     pub preview: bool,
 }
 
-#[derive(Args)]
+#[derive(Args, Default, PartialEq)]
 pub struct EffectArgs {
     /// 本次发豆瓣广播
     #[arg(long, conflicts_with = "no_broadcast")]

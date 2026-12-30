@@ -5,10 +5,10 @@
 use crate::community::{Batch, next_start};
 use crate::douban::{Douban, text};
 use crate::error::{Error, Result};
-use crate::html::{between, plain, unescape};
+use crate::html::{attribute, between, plain, unescape};
 use crate::model::{Work, WorkKind};
 use crate::post::{Author, Post, PostKind, PostLink};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 
 const ITEM_PAGE: usize = 25;
 
@@ -22,6 +22,16 @@ pub struct Doulist {
     pub private: bool,
     pub items: usize,
     pub updated_at: String,
+}
+
+/// 自己的豆列可以修改的部分。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Settings {
+    pub name: String,
+    pub about: String,
+    pub private: bool,
+    /// 豆瓣的分类，提交时要带上，否则会被清掉。
+    pub tags: Vec<String>,
 }
 
 /// 豆瓣给每种内容的编号，和内容的 ID 一起才能确定是哪一个。
@@ -136,7 +146,7 @@ impl Douban {
             let html = self.doulist_page(id, &format!("start={from}"))?;
             let head = between(&html, "<h1>", "</h1>").unwrap_or_default();
             contents.name = plain(head);
-            contents.own = html.contains("class=\"doulist-admin\"");
+            contents.own = is_own(&html);
             contents.private = head.contains("is-private");
             for item in item_blocks(&html) {
                 match parse_item(item) {
@@ -179,6 +189,29 @@ impl Douban {
             })
     }
 
+    /// 自己的豆列的设置；不是自己创建的返回 `None`。
+    pub fn doulist_settings(&self, id: &str) -> Result<Option<Settings>> {
+        if !is_own(&self.doulist_page(id, "")?) {
+            return Ok(None);
+        }
+        let html = self.web_page(&self.hosts.www, &format!("doulist/{id}/edit"))?;
+        parse_settings(&html)
+            .map(Some)
+            .ok_or_else(|| Error::Parse("没有读懂豆列的修改页，请到网页上修改".into()))
+    }
+
+    pub fn save_doulist_settings(&self, id: &str, settings: &Settings) -> Result<()> {
+        let mut form = vec![
+            ("dl_title", settings.name.clone()),
+            ("dl_about", settings.about.clone()),
+            ("dl_private", settings.private.to_string()),
+            ("dl_submit", "更新豆列".into()),
+        ];
+        form.extend(settings.tags.iter().map(|tag| ("dl_tags", tag.clone())));
+        self.web_post(&format!("doulist/{id}/edit"), &form)
+            .map(drop)
+    }
+
     /// 新建豆列，返回它的 ID。参数以网页脚本 `doulist_dialog.js` 为准，下面两个也是。
     pub fn create_doulist(&self, name: &str, private: bool) -> Result<String> {
         let form = [("title", name.into()), ("is_private", private.to_string())];
@@ -213,6 +246,31 @@ pub fn doulist_id(url: &str) -> Option<&str> {
     let rest = url.split_once("douban.com/doulist/")?.1;
     let id = rest.split(['/', '?', '#']).next()?;
     (!id.is_empty() && id.bytes().all(|b| b.is_ascii_digit())).then_some(id)
+}
+
+fn is_own(html: &str) -> bool {
+    html.contains("class=\"doulist-admin\"")
+}
+
+fn parse_settings(html: &str) -> Option<Settings> {
+    let form = between(html, "id=\"doulist-form\"", "</form>")?;
+    let inputs = || form.split("<input").skip(1);
+    let named = |name: &'static str| {
+        inputs().filter(move |tag| attribute(tag, "name").as_deref() == Some(name))
+    };
+    let is_checked =
+        |tag: &&str| (tag.split('>').next()).is_some_and(|tag| tag.contains("checked"));
+    let about = between(form, "name=\"dl_about\"", "</textarea>")?;
+    let private = named("dl_private").find(is_checked)?;
+    // 页面脚本里有一个写着 {t} 的模板，不是真正的分类。
+    let tags = named("dl_tags").filter(is_checked);
+    let tags = tags.filter_map(|tag| attribute(tag, "value").filter(|t| t != "{t}"));
+    Some(Settings {
+        name: attribute(named("dl_title").next()?, "value")?,
+        about: unescape(about.split_once('>')?.1).replace("\r\n", "\n"),
+        private: attribute(private, "value")? == "true",
+        tags: tags.collect(),
+    })
 }
 
 fn parse_doulist(entry: &str, own: bool) -> Option<Doulist> {
@@ -374,6 +432,33 @@ mod tests {
         );
         assert_eq!(item.title(), "说的话");
         assert_eq!(parse_item(">该内容你没有权限查看或已被作者删除。"), None);
+    }
+
+    #[test]
+    fn settings_keep_the_chosen_categories() {
+        let html = r#"<form id="doulist-form" method="post">
+            <input name="dl_title" type="text" value="书 &amp; 影"/>
+            <textarea name="dl_about" rows="5">第一行
+第二行 &#34;引&#34;</textarea>
+            <input type="checkbox" value="电影" name="dl_tags" />
+            <input type="checkbox" checked value="读书" name="dl_tags" />
+            <input type="checkbox" checked="checked" value="{t}" name="dl_tags" />
+            <input type="radio" name="dl_private" value="false" id="a"
+
+              >
+            <input type="radio" name="dl_private" value="true" id="b"
+              checked
+              ></form>"#;
+        let settings = parse_settings(html).unwrap();
+        assert_eq!(
+            settings,
+            Settings {
+                name: "书 & 影".into(),
+                about: "第一行\n第二行 \"引\"".into(),
+                private: true,
+                tags: vec!["读书".into()],
+            }
+        );
     }
 
     #[test]
