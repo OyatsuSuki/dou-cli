@@ -1,7 +1,9 @@
 //! 用户在豆瓣上发表的内容：小组帖子、日记、评论和广播。
 
 use crate::error::{Result, invalid};
+use crate::richtext::RichText;
 use serde::{Deserialize, Serialize};
+use serde_json::json;
 use std::cmp::Reverse;
 use std::collections::BTreeSet;
 
@@ -402,7 +404,8 @@ impl Found {
 
     /// 用全文核对，并补上搜索结果里没有的信息。返回是否相符。
     pub fn check(&mut self, query: &Query, article: Article) -> bool {
-        let text = article.text;
+        // 加粗之类的标记会把词隔开，核对时去掉。
+        let text = RichText::from_markdown(&article.text).map_or(article.text, |t| t.text());
         self.post.absorb(article.post);
         let all = format!("{}\n{text}", self.post.title);
         if !query.all_in(&all) {
@@ -488,22 +491,24 @@ pub struct Article {
 impl Article {
     pub fn to_markdown(&self) -> String {
         let post = &self.post;
-        let mut out = format!("# {}\n\n", post.heading());
+        let mut out = "---\n".to_string();
         let about = match post.kind {
             PostKind::Topic => "小组",
             _ => "作品",
         };
+        // `title` 是发表时会读取的名字，见 `RichText::take_title`。
         for (name, value) in [
+            ("title", post.title.as_str()),
             ("作者", post.author.name.as_str()),
             (about, &post.about),
             ("时间", &post.created_at),
             ("原文", &post.url),
         ] {
             if !value.is_empty() {
-                out += &format!("- {name}：{value}\n");
+                out += &format!("{name}: {}\n", json!(value));
             }
         }
-        out += &format!("\n{}\n", self.text);
+        out += &format!("---\n\n{}\n", self.text);
         if let Some(comments) = self.comments.as_ref().filter(|c| !c.is_empty()) {
             out += &format!("\n## 回复（{}）\n", comments.len());
             for c in comments {

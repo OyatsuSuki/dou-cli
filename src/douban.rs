@@ -31,6 +31,7 @@ pub(crate) struct Hosts {
     movie: String,
     music: String,
     search: String,
+    pub(crate) upload: String,
 }
 
 impl Hosts {
@@ -45,6 +46,7 @@ impl Hosts {
             movie: host("movie"),
             music: host("music"),
             search: host("search"),
+            upload: host("upload"),
         }
     }
 
@@ -129,7 +131,8 @@ impl Douban {
     ) -> Result<Reply> {
         for wait in [2, 5] {
             match self.send_once(url, origin, mobile, cookie, form) {
-                Err(Error::Network(_)) if form.is_none() => {
+                Err(Error::Network(why)) if form.is_none() => {
+                    eprintln!("网络出错，再试一次：{why}");
                     std::thread::sleep(self.interval * wait);
                 }
                 other => return other,
@@ -261,6 +264,55 @@ impl Douban {
             .send_json(body)
             .map_err(|e| Error::Network(e.to_string()))?;
         read_json(&self.read(response)?)
+    }
+
+    /// 上传一个文件：输入框的名字、图片格式和内容。文件原来的名字不发给豆瓣。
+    /// 重复上传只会多出一张没有用到的图片，所以网络出错时可以再试。
+    pub(crate) fn post_file(
+        &self,
+        url: &str,
+        origin: &str,
+        fields: &[(&str, String)],
+        (name, format, bytes): (&str, &str, &[u8]),
+    ) -> Result<Value> {
+        const BOUNDARY: &str = "----dou-9f3b6c1e7a2d4058";
+        let mut body = Vec::new();
+        for (field, value) in fields {
+            let head = format!("Content-Disposition: form-data; name=\"{field}\"");
+            body.extend(format!("--{BOUNDARY}\r\n{head}\r\n\r\n{value}\r\n").bytes());
+        }
+        let head = format!(
+            "Content-Disposition: form-data; name=\"{name}\"; filename=\"image.{format}\"\r\n\
+             Content-Type: image/{format}"
+        );
+        body.extend(format!("--{BOUNDARY}\r\n{head}\r\n\r\n").bytes());
+        body.extend(bytes);
+        body.extend(format!("\r\n--{BOUNDARY}--\r\n").bytes());
+        let cookie = self.session()?.cookie_header();
+        let send = || {
+            self.pause();
+            let response = self
+                .agent
+                .post(url)
+                .config()
+                .timeout_global(Some(Duration::from_secs(120)))
+                .build()
+                .header("User-Agent", DESKTOP_UA)
+                .header("Referer", format!("{origin}/"))
+                .header("Origin", origin)
+                .header("Cookie", &cookie)
+                .header(
+                    "Content-Type",
+                    format!("multipart/form-data; boundary={BOUNDARY}"),
+                )
+                .send(&body[..])
+                .map_err(|e| Error::Network(e.to_string()))?;
+            self.read(response)
+        };
+        read_json(&send().or_else(|e| match e {
+            Error::Network(_) => send(),
+            e => Err(e),
+        })?)
     }
 
     pub(crate) fn api_delete(&self, path: &str) -> Result<()> {
@@ -624,6 +676,30 @@ fn list_item_ids(html: &str) -> impl Iterator<Item = String> {
 }
 
 /// 网页表单成功时跳转，或返回一个网页。
+/// 下载网上的图片，不带登录信息。
+pub(crate) fn download(url: &str, limit: usize) -> std::result::Result<Vec<u8>, String> {
+    let agent: ureq::Agent = ureq::Agent::config_builder()
+        .timeout_global(Some(Duration::from_secs(60)))
+        .http_status_as_error(false)
+        .build()
+        .into();
+    let mut request = agent.get(url).header("User-Agent", DESKTOP_UA);
+    // 豆瓣的图片只给从豆瓣网页来的请求。
+    if url.contains(".doubanio.com/") {
+        request = request.header("Referer", "https://www.douban.com/");
+    }
+    let mut response = request.call().map_err(|e| e.to_string())?;
+    let status = response.status();
+    if !status.is_success() {
+        return Err(format!("HTTP {}", status.as_u16()));
+    }
+    let body = response.body_mut().with_config().limit(limit as u64 + 1);
+    body.read_to_vec().map_err(|e| match e {
+        ureq::Error::BodyExceedsLimit(_) => format!("超过 {} MB", limit / 1024 / 1024),
+        e => e.to_string(),
+    })
+}
+
 fn accepted(reply: &Reply) -> Result<()> {
     match reply.status {
         _ if reply.location.contains("/login") => Err(Error::Auth("登录已失效".into())),
@@ -864,11 +940,11 @@ fn parse_work(work: &Value) -> Result<Work> {
         }
         WorkKind::Movie | WorkKind::Tv => {
             parsed.creators = names(&work["directors"]);
-            // 各地的上映日期只取最早列出的一个，去掉“(中国大陆)”这样的说明。
-            let released = list(&work["pubdate"]).into_iter().next();
-            parsed.pubdate = released
-                .and_then(|d| d.split('(').next().map(str::to_string))
-                .unwrap_or_else(|| text(&work["year"]));
+            // 各地的上映日期只取最早的一个，去掉“(中国大陆)”这样的说明。豆瓣不一定按时间列出。
+            let released = list(&work["pubdate"]).into_iter();
+            let released = released.filter_map(|d| Some(d.split('(').next()?.trim().to_string()));
+            let released = released.filter(|d| d.starts_with(|c: char| c.is_ascii_digit()));
+            parsed.pubdate = released.min().unwrap_or_else(|| text(&work["year"]));
         }
         WorkKind::Music => {
             parsed.creators = names(&work["singer"]);

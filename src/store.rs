@@ -607,10 +607,8 @@ pub struct Filter {
 
 impl Filter {
     pub fn matches(&self, r: &Record) -> bool {
-        let any_contains = |texts: &[String], part: &str| {
-            let part = part.to_lowercase();
-            texts.iter().any(|t| t.to_lowercase().contains(&part))
-        };
+        let any_contains =
+            |texts: &[String], part: &str| texts.iter().any(|text| contains(text, part));
         let day = r.marked_at.as_deref().and_then(|t| t.get(..10));
         (self.kinds.is_empty() || self.kinds.contains(&r.kind))
             && (self.status).is_none_or(|s| s.status == r.state.status && s.fits(r.kind))
@@ -630,14 +628,42 @@ impl Filter {
             && (self.min_rating).is_none_or(|x| r.state.rating.is_some_and(|y| y >= x))
             && (self.commented).is_none_or(|c| c != r.state.comment.is_empty())
             && self.query.as_ref().is_none_or(|q| {
-                let q = q.to_lowercase();
-                std::iter::once(&r.title)
-                    .chain(&r.creators)
-                    .chain(&r.publishers)
-                    .chain(&r.actors)
-                    .chain(&r.genres)
-                    .chain(std::iter::once(&r.state.comment))
-                    .any(|text| text.to_lowercase().contains(&q))
+                q.split_whitespace().all(|word| {
+                    std::iter::once(&r.title)
+                        .chain(&r.creators)
+                        .chain(&r.publishers)
+                        .chain(&r.actors)
+                        .chain(&r.genres)
+                        .chain(std::iter::once(&r.state.comment))
+                        .any(|text| contains(text, word))
+                })
             })
+    }
+}
+
+/// 不分大小写，也不计较人名里的间隔号和空格，例如“亚当·斯密”和“亚当斯密”。
+fn contains(text: &str, part: &str) -> bool {
+    let fold = |text: &str| {
+        let is_joint = |c: char| c.is_whitespace() || "·•・‧-－".contains(c);
+        let kept = text.chars().filter(|c| !is_joint(*c));
+        kept.collect::<String>().to_lowercase()
+    };
+    match fold(part) {
+        part if part.is_empty() => true,
+        part => fold(text).contains(&part),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn names_match_whatever_joins_their_parts() {
+        assert!(contains("亚当·斯密", "亚当斯密"));
+        assert!(contains("亚当斯密", "亚当・斯密"));
+        assert!(contains("Jean-Paul Sartre", "jean paul"));
+        assert!(contains("C++ Primer", "c++"));
+        assert!(!contains("卡尔·马克思", "亚当"));
     }
 }

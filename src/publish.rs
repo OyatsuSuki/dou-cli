@@ -6,7 +6,7 @@ use crate::engage::Target;
 use crate::error::{Error, Result, invalid};
 use crate::model::WorkKind;
 use crate::post::{PostKind, PostLink};
-use crate::richtext::RichText;
+use crate::richtext::image_ids;
 use serde_json::{Value, json};
 
 /// 发表在哪里。
@@ -31,7 +31,8 @@ pub struct Piece {
     pub place: Place,
     /// 广播没有标题。
     pub title: String,
-    pub content: RichText,
+    /// 豆瓣编辑器的内容，图片已经上传。
+    pub content: Value,
     pub private: bool,
     /// 同步到动态，关注的人会看到。
     pub broadcast: bool,
@@ -109,7 +110,7 @@ impl Place {
 impl Douban {
     /// 发表，返回新内容的链接。
     pub fn publish(&self, piece: &Piece) -> Result<String> {
-        let content = json!(piece.content).to_string();
+        let content = piece.content.to_string();
         let created = match &piece.place {
             Place::Work {
                 kind,
@@ -148,6 +149,7 @@ impl Douban {
                     "title": piece.title, "content": content, "subtype": place.subtype(),
                     "send_status": piece.broadcast, "original": false,
                 });
+                add_images(&mut post, &piece.content, &Value::Null);
                 match place {
                     Place::Group(id, _) => post["group_id"] = json!(id),
                     _ => {
@@ -264,6 +266,30 @@ impl Douban {
             }
             section => self.submit(&self.hosts.www, &format!("{section}/{id}/remove")),
         }
+    }
+}
+
+/// 新版编辑器提交时另外列出图片，写成“次序_ID”。`old` 是编辑页上已有的图片，它们的次序不变。
+pub(crate) fn add_images(post: &mut Value, content: &Value, old: &Value) {
+    let old = old.as_array().map_or(&[][..], Vec::as_slice);
+    let place = |photo: &Value| match &photo["seq_id"] {
+        Value::Number(n) => n.as_u64(),
+        n => text(n).parse().ok(),
+    };
+    let mut last = old.iter().filter_map(place).max().unwrap_or(0);
+    let ids = image_ids(content).into_iter().map(|id| {
+        let known = old.iter().find(|photo| id_of(photo) == id).and_then(place);
+        let place = known.unwrap_or_else(|| {
+            last += 1;
+            last
+        });
+        format!("{place}_{id}")
+    });
+    let ids: Vec<_> = ids.collect();
+    if !ids.is_empty() {
+        post["image_ids"] = json!(ids.join(","));
+        // 图片夹在文字之间；另一种布局是画廊。
+        post["image_layout"] = json!("vertical");
     }
 }
 

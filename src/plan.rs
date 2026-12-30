@@ -434,7 +434,8 @@ pub fn check_id(id: &str) -> Result<()> {
 
 /// `-` 或 `0` 表示清空评分。电子表格可能把 5 存成 5.0。
 pub fn parse_rating(text: &str) -> Result<Option<u8>> {
-    match text.strip_suffix(".0").unwrap_or(text) {
+    let number = text.trim_end_matches('星').trim_end();
+    match number.strip_suffix(".0").unwrap_or(number) {
         CLEAR | "0" => Ok(None),
         digit => match digit.parse() {
             Ok(r @ 1..=5) => Ok(Some(r)),

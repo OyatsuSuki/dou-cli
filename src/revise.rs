@@ -4,9 +4,11 @@ use crate::douban::{Douban, text};
 use crate::engage::refused;
 use crate::error::{Error, Result, invalid};
 use crate::html::{attribute, between};
+use crate::images::Album;
 use crate::model::WorkKind;
-use crate::post::{PostKind, PostLink};
-use crate::publish::refused_review;
+use crate::post::{PostKind, PostLink, normalize};
+use crate::publish::{add_images, refused_review};
+use crate::richtext::{image_ids, images_in};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
@@ -33,7 +35,7 @@ enum Form {
     Topic {
         settings: Value,
         group: Option<String>,
-        has_media: bool,
+        photos: Value,
     },
     Note(Fields),
     Review {
@@ -67,6 +69,12 @@ impl Version {
         Ok(())
     }
 
+    /// 两份正文的文字和图片是否相同。豆瓣存下来的写法会有细微差别，所以不直接比较。
+    pub fn reads_like(&self, other: &Version) -> bool {
+        normalize(&self.text()) == normalize(&other.text())
+            && image_ids(&self.content) == image_ids(&other.content)
+    }
+
     /// 不带格式的正文，每段一行。
     pub fn text(&self) -> String {
         let blocks = self.content["blocks"].as_array().into_iter().flatten();
@@ -86,22 +94,41 @@ impl Editable {
         !matches!(&self.form, Form::Topic { settings, .. } if settings["subtype"] == "personal")
     }
 
-    /// 重新提交图片和视频的规则没有弄清，换掉正文又会丢掉里面的卡片，这些情况不修改。
+    /// 新图片要上传到哪里。
+    pub fn album(&self) -> Result<Album> {
+        match &self.form {
+            Form::Topic { .. } => Ok(Album::Topic),
+            Form::Review { host, id, .. } => Ok(Album::Review(host.clone(), id.clone())),
+            Form::Note(_) => {
+                invalid("旧版日记只能保留原有的图片，不能用 dou 添加新图片，请到网页上添加")
+            }
+        }
+    }
+
+    /// 重新提交视频和画廊的规则没有弄清，换掉正文又会丢掉里面的卡片，这些情况不修改。
     pub fn check(&self, new: &Version) -> Result<()> {
         if self.only_access_changes(new) {
             return Ok(());
         }
-        let has_media = matches!(
-            self.form,
+        // 画廊里的图片不在正文的任何一段里。
+        let in_text = images_in(&self.now.content).len();
+        let images = self.now.embeds().filter(|e| *e == "IMAGE").count();
+        let (has_video, photos) = match &self.form {
             Form::Topic {
-                has_media: true,
-                ..
-            }
-        );
-        if has_media || self.now.embeds().any(|e| matches!(e, "IMAGE" | "VIDEO")) {
-            return invalid("原文里有图片或视频，用 dou 修改可能会丢掉它们，请到网页上修改");
+                settings, photos, ..
+            } => (
+                !settings["video_info"].is_null(),
+                photos.as_array().map_or(0, Vec::len),
+            ),
+            _ => (false, 0),
+        };
+        if has_video || self.now.embeds().any(|e| e == "VIDEO") {
+            return invalid("原文里有视频，用 dou 修改可能会丢掉它，请到网页上修改");
         }
-        let is_plain = |e: &str| matches!(e, "LINK" | "SEPARATOR");
+        if images > in_text || photos > in_text {
+            return invalid("原文的图片排成了画廊，用 dou 修改可能会丢掉它们，请到网页上修改");
+        }
+        let is_plain = |e: &str| matches!(e, "LINK" | "SEPARATOR" | "IMAGE");
         if new.content != self.now.content && !self.now.embeds().all(is_plain) {
             return invalid("原文里有作品卡片之类的内容，换掉正文会丢掉它们，请到网页上修改");
         }
@@ -152,7 +179,9 @@ impl Douban {
         let content = new.content.to_string();
         match &article.form {
             Form::Topic {
-                settings, group, ..
+                settings,
+                group,
+                photos,
             } => {
                 let list = |name: &str| join(&settings[name], ",");
                 let mut post = json!({
@@ -164,6 +193,7 @@ impl Douban {
                     "accessible": settings["accessible"],
                     "reply_limit": settings["reply_limit"], "send_status": false,
                 });
+                add_images(&mut post, &new.content, photos);
                 if new.access != article.now.access {
                     post["accessible"] = json!(new.access);
                     // 网页设为仅自己可见时会关掉回复，公开时要重新打开。
@@ -231,9 +261,6 @@ fn read_topic(html: &str) -> Result<Editable> {
     let settings = state("topic").ok_or_else(unreadable)?;
     let subtype = text(&settings["subtype"]);
     let group = state("group").map(|g| text(&g["id"]));
-    let has_photos = state("topic.photos")
-        .and_then(|p| Some(!p.as_array()?.is_empty()))
-        .unwrap_or(false);
     Ok(Editable {
         now: Version {
             title: text(&settings["title"]),
@@ -242,7 +269,7 @@ fn read_topic(html: &str) -> Result<Editable> {
                 .then(|| text(&settings["accessible"])),
         },
         form: Form::Topic {
-            has_media: has_photos || !settings["video_info"].is_null(),
+            photos: state("topic.photos").unwrap_or_default(),
             group: group.filter(|id| !id.is_empty()),
             settings,
         },

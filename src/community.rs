@@ -336,7 +336,10 @@ impl Douban {
         post.url = link.web_url(&post.url);
         let text = match link.kind {
             PostKind::Status if found["content"].is_null() => text(&found["text"]),
-            _ => to_markdown(found["content"].as_str().unwrap_or_default()),
+            _ => {
+                let html = found["content"].as_str().unwrap_or_default();
+                to_markdown(&with_photos(html, &found["photos"]))
+            }
         };
         Ok(Article {
             post,
@@ -755,6 +758,24 @@ pub fn group_id(url: &str) -> Option<&str> {
     let id = url.split_once("douban.com/group/")?.1;
     let id = id.split(['/', '?', '#']).next()?;
     (!id.is_empty()).then_some(id)
+}
+
+/// 旧版日记的正文里只有图片的编号，地址和说明另外列在 `photos` 里。
+fn with_photos(html: &str, photos: &Value) -> String {
+    let mut html = html.to_string();
+    for photo in photos.as_array().into_iter().flatten() {
+        let tag = format!("id=\"{}\"", text(&photo["tag_name"]));
+        let image = &photo["image"];
+        let url = [&image["large"]["url"], &image["normal"]["url"]];
+        let Some(url) = url.into_iter().find_map(Value::as_str) else {
+            continue;
+        };
+        let escape = |text: &str| text.replace('&', "&amp;").replace('"', "&quot;");
+        let (url, about) = (escape(url), escape(&text(&photo["description"])));
+        let whole = format!("{tag} src=\"{url}\" alt=\"{about}\"");
+        html = html.replace(&tag, &whole);
+    }
+    html
 }
 
 #[cfg(test)]

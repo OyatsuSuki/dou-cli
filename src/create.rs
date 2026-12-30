@@ -8,11 +8,13 @@ use crate::output::{Output, work_url};
 use dou_cli::douban::Douban;
 use dou_cli::engage::Target;
 use dou_cli::error::{Error, Result, invalid};
+use dou_cli::images::{Album, Upload, prepare};
 use dou_cli::post::PostLink;
 use dou_cli::publish::{Piece, Place};
 use dou_cli::richtext::RichText;
 use dou_cli::store::{Action, ActionLog};
-use serde_json::json;
+use serde_json::{Value, json};
+use std::path::PathBuf;
 
 /// 豆瓣要求长评至少写这么多字。
 pub const MIN_REVIEW: usize = 140;
@@ -23,9 +25,11 @@ const MAX_RESHARE: usize = 350;
 /// 写好的一篇内容，以及怎样发表。
 #[derive(Default)]
 struct Written {
-    /// 广播没有标题。
-    title: String,
+    /// 广播没有标题；文章没有单独写的，从正文里找。
+    title: Option<String>,
     text: String,
+    /// 图片的路径从这里算起。
+    folder: PathBuf,
     private: bool,
     broadcast: bool,
     draft: bool,
@@ -33,26 +37,30 @@ struct Written {
 
 impl Written {
     fn read(article: &ArticleArgs) -> Result<Self> {
-        let title = article.title.trim().to_string();
-        if title.is_empty() {
+        let title = article.title.as_deref().map(str::trim);
+        if title.is_some_and(str::is_empty) {
             return invalid("标题是空的");
         }
+        let (text, folder) = read_article(&article.file)?;
         Ok(Written {
-            title,
-            text: read_article(&article.file)?,
+            title: title.map(str::to_string),
+            text,
+            folder,
             ..Written::default()
         })
     }
 }
 
-/// 读取要发表的 Markdown 文件，`-` 表示标准输入。
-pub fn read_article(file: &str) -> Result<String> {
+/// 读取要发表的 Markdown 文件，`-` 表示标准输入。同时返回文件所在的目录。
+pub fn read_article(file: &str) -> Result<(String, PathBuf)> {
     if file == "-" {
-        return written(file);
+        return Ok((written(file)?, PathBuf::new()));
     }
     let text = std::fs::read_to_string(file)
         .map_err(|e| Error::Invalid(format!("读取不了 {file}：{e}")))?;
-    Ok(text.trim_start_matches('\u{feff}').trim().into())
+    let text = text.trim_start_matches('\u{feff}').trim();
+    let folder = PathBuf::from(file).parent().map(PathBuf::from);
+    Ok((text.into(), folder.unwrap_or_default()))
 }
 
 impl App {
@@ -148,21 +156,31 @@ impl App {
         let Written {
             title,
             text: written,
+            folder,
             private,
             broadcast,
             draft,
         } = new;
-        let content = RichText::from_markdown(&written)?;
-        if content.length() == 0 {
+        let mut article = RichText::from_markdown(&written)?;
+        let title = match place {
+            Place::Status => String::new(),
+            _ => match article.take_title(title.as_deref()) {
+                Some(title) => title,
+                None => return invalid("没有标题。请用 --title 写上，或在正文开头写 # 标题"),
+            },
+        };
+        if article.is_empty() {
             return invalid("要发表的内容是空的");
         }
-        if matches!(place, Place::Work { .. }) && content.length() < MIN_REVIEW {
+        if matches!(place, Place::Work { .. }) && article.length() < MIN_REVIEW {
             return invalid(format!(
                 "豆瓣要求长评至少 {MIN_REVIEW} 字，现在是 {} 字。短的可以用 dou set --comment 写短评",
-                content.length()
+                article.length()
             ));
         }
+        let (mut content, uploads) = prepare(&article, &folder, None)?;
         let (apply, mut notices) = self.may_write("write_publish", write)?;
+        notices.extend(article.notices());
         let douban = self.douban()?;
         let (what, url) = describe_place(&douban, &place)?;
         if let Place::Work {
@@ -199,6 +217,9 @@ impl App {
         if !url.is_empty() {
             data["to"] = json!(url);
         }
+        if !uploads.is_empty() {
+            data["images"] = list_images(&uploads);
+        }
         if !draft {
             data["private"] = json!(private);
             data["broadcast"] = json!(broadcast);
@@ -228,6 +249,9 @@ impl App {
                 manner.push("标明有剧透".into());
             }
         }
+        if !uploads.is_empty() {
+            manner.push(format!("上传 {} 张图片", uploads.len()));
+        }
         let verb = if draft {
             format!("存成草稿：{what}")
         } else {
@@ -236,11 +260,17 @@ impl App {
         let manner = manner.join("，");
         let shown = match title.as_str() {
             "" => written.clone(),
-            title => format!("# {title}\n\n{}", written),
+            title => format!("标题：{title}\n\n{written}"),
         };
         let mut text = format!("将{verb}（{manner}）\n\n{shown}");
         let mut exit = 0;
         if apply {
+            let album = match &place {
+                Place::Work { kind, id, .. } => Album::NewReview(*kind, id.clone()),
+                _ => Album::Topic,
+            };
+            // 图片都传好了才发表，所以这里出错时什么都没有发出去。
+            douban.upload_images(&mut content, &uploads, &album)?;
             let piece = Piece {
                 place,
                 title: title.clone(),
@@ -334,6 +364,14 @@ impl App {
         out.exit = exit;
         Ok(out)
     }
+}
+
+/// 预览里列出要上传的图片。
+pub fn list_images(uploads: &[Upload]) -> Value {
+    let images = uploads.iter().map(|upload| &upload.image);
+    images
+        .map(|image| json!({"source": image.source, "caption": image.caption}))
+        .collect()
 }
 
 /// 要发表的是什么，以及所在的小组或作品的链接。

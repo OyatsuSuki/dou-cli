@@ -238,8 +238,10 @@ fn break_reply(request: tiny_http::Request) {
 }
 
 fn serve(mut request: tiny_http::Request, site: &Mutex<Site>) {
-    let mut body = String::new();
-    request.as_reader().read_to_string(&mut body).unwrap();
+    let mut body = Vec::new();
+    request.as_reader().read_to_end(&mut body).unwrap();
+    // 上传的图片不是文字。
+    let body = String::from_utf8_lossy(&body);
     let url = request.url().to_string();
     let (path, query) = url.split_once('?').unwrap_or((&url, ""));
     let logged_in = request
@@ -261,6 +263,7 @@ fn serve(mut request: tiny_http::Request, site: &Mutex<Site>) {
                 .collect()
         }
         Err(_) if is_delete => query.clone(),
+        Err(_) if body.starts_with("------dou") => parse_multipart(&body),
         Err(_) => parse_form(&body),
     };
     let is_post = is_delete || *request.method() == tiny_http::Method::Post;
@@ -342,6 +345,10 @@ fn respond(
             ),
         };
     }
+    if path == "/pic.gif" {
+        assert!(!logged_in, "下载图片时不带登录信息");
+        return (200, json!("GIF89a"), None);
+    }
     if !logged_in {
         return (
             302,
@@ -416,6 +423,14 @@ fn respond(
     }
     if let Some(reply) = respond_edit_page(site, path) {
         return reply;
+    }
+    if path == "/topic/create" {
+        let page = "var o = {upload_auth_token: 'TOKEN'}";
+        return (200, json!(page), None);
+    }
+    if path == "/subject/4/new_review" {
+        let page = "[{name: 'upload_auth_token', value: 'TOKEN'}]";
+        return (200, json!(page), None);
     }
     if let Some(reply) = respond_published(site, path) {
         return reply;
@@ -598,6 +613,15 @@ fn publish(site: &mut Site, path: &str, form: &BTreeMap<String, String>) -> Opti
             .push((format!("{section}/{id}"), form.clone()));
     };
     match path.split('/').collect::<Vec<_>>()[..] {
+        ["j", "group", "topic", "add_photo"] | ["j", "review", "upload_image"] => {
+            assert_eq!(form["upload_auth_token"], "TOKEN");
+            let bytes = form.get("image_file").unwrap_or_else(|| &form["picfile"]);
+            if bytes.contains("太花") {
+                return ok(json!({"r": 1, "err": "图片不合适"}));
+            }
+            let url = format!("https://img1.doubanio.com/view/x/l/public/p{id}.webp");
+            ok(json!({"r": 0, "photo": {"id": id, "url": url, "width": 8, "height": 6}}))
+        }
         ["topic", "post"] if form["content"].contains("验证") => Some((
             403,
             json!({"code": 1078, "msg": "need_tencent", "localized_message": "请完成验证"}),
@@ -758,9 +782,14 @@ fn respond_edit_page(site: &Site, path: &str) -> Option<Reply> {
             "topic_tag_ids": [7], "interest_tags": [{"name": "哲学"}, {"name": "读书"}],
             "video_info": null,
         });
+        let photos: Vec<Value> = (get("image_ids").split(','))
+            .filter_map(|image| image.split_once('_'))
+            .map(|(at, id)| json!({"id": id, "seq_id": at}))
+            .collect();
+        let photos = json!(photos);
         format!(
             "<script>var __INIT_STATE__ = {{}}\n__INIT_STATE__.topic = {topic}\n\
-             __INIT_STATE__.topic.photos = []\n</script>"
+             __INIT_STATE__.topic.photos = {photos}\n</script>"
         )
     };
     Some((200, Value::String(page), None))
@@ -1370,6 +1399,16 @@ fn parse_form(text: &str) -> BTreeMap<String, String> {
         .filter_map(|pair| pair.split_once('='))
         .map(|(k, v)| (decode(k), decode(v)))
         .collect()
+}
+
+fn parse_multipart(body: &str) -> BTreeMap<String, String> {
+    let mark = body.lines().next().unwrap();
+    let parts = body.split(mark).filter_map(|part| {
+        let (head, value) = part.split_once("\r\n\r\n")?;
+        let name = head.split_once("name=\"")?.1.split('"').next()?;
+        Some((name.to_string(), value.strip_suffix("\r\n")?.to_string()))
+    });
+    parts.collect()
 }
 
 fn decode(text: &str) -> String {
@@ -2887,7 +2926,7 @@ fn articles_are_read_in_full_and_saved() {
         "https://www.douban.com/note/20/",
     );
     let shown = w.ok(&["show", topic]);
-    assert_eq!(shown["posts"][0]["text"], "三大批判的译本");
+    assert_eq!(shown["posts"][0]["text"], "三大批判的**译本**");
     assert_eq!(shown["posts"][0]["comments"], Value::Null);
     let shown = w.ok(&["show", topic, "--replies"]);
     let comments = &shown["posts"][0]["comments"];
@@ -2898,7 +2937,7 @@ fn articles_are_read_in_full_and_saved() {
     assert_eq!(saved["posts"].as_array().unwrap().len(), 2);
     let text = std::fs::read_to_string(w.path("文章/康德译本比较 20.md")).unwrap();
     assert!(
-        text.starts_with("# 康德译本比较\n\n- 作者：某人\n"),
+        text.starts_with("---\ntitle: \"康德译本比较\"\n作者: \"某人\"\n"),
         "{text}"
     );
     assert!(
@@ -3700,8 +3739,6 @@ fn doubtful_publishing_is_reported_and_not_repeated() {
     w.ok(&["new", "广播", "验证", "--draft", "--apply"]);
 
     let written = w.posts().len();
-    let picture = article(&w, "![图](a.png)", &["日记", "--apply"]);
-    w.fails(&picture, 2, "invalid_input");
     w.fails(&["new", "广播", " ", "--apply"], 2, "invalid_input");
     let outside = "https://www.douban.com/group/98/";
     let stranger = article(&w, "正文", &["帖子", "--to", outside, "--apply"]);
@@ -3981,8 +4018,11 @@ fn old_diaries_and_reviews_keep_their_settings() {
         ["note_privacy", "author_tags", "cannot_reply", "is_original"].map(|k| form[k].as_str()),
         ["X", "哲学", "on", ""]
     );
-    w.fails(&["set", url, "--title", "x"], 2, "invalid_input");
     note(&plain);
+    std::fs::write(w.path("new.gif"), "GIF89a").unwrap();
+    std::fs::write(w.path("a.md"), "![](new.gif)").unwrap();
+    let error = w.fails(&["set", url, "--file", "a.md"], 2, "invalid_input");
+    assert!(error.contains("旧版日记"), "{error}");
     let renamed = w.ok(&["set", url, "--title", "新标题", "--apply"]);
     assert_eq!(renamed["outcome"], "applied");
     assert_eq!(w.posts().pop().unwrap().0, "/j/note/publish");
@@ -4004,6 +4044,136 @@ fn old_diaries_and_reviews_keep_their_settings() {
     w.fails(&["set", &url, "--private"], 2, "invalid_input");
     std::fs::write(w.path("a.md"), "太短").unwrap();
     w.fails(&["set", &url, "--file", "a.md"], 2, "invalid_input");
+}
+
+#[test]
+fn images_are_uploaded_only_when_publishing() {
+    let w = world_with_articles();
+    std::fs::create_dir(w.path("稿")).unwrap();
+    std::fs::write(w.path("稿/a b.png"), b"\x89PNG\xff\xfe").unwrap();
+    let markdown = format!(
+        "# 题目\n\n前![图一](a%20b.png)后\n\n![网图]({}/pic.gif)\n\n![](<a b.png>)",
+        w.url
+    );
+    std::fs::write(w.path("稿/文.md"), &markdown).unwrap();
+    let new = ["new", "日记", "稿/文.md", "--private"];
+    let preview = w.ok(&new);
+    assert_eq!(preview["title"], "题目");
+    assert_eq!(preview["images"][0]["source"], "a%20b.png");
+    assert_eq!(preview["images"].as_array().unwrap().len(), 3);
+    assert!(w.posts().is_empty());
+
+    let sent = w.ok(&[&new[..], &["--apply"]].concat());
+    assert_eq!(sent["outcome"], "applied");
+    let posts = w.posts();
+    let uploads = posts.iter().filter(|p| p.0.ends_with("/add_photo"));
+    assert_eq!(uploads.count(), 3);
+    let form = &posts.last().unwrap().1;
+    assert_eq!(form["image_ids"], "1_701,2_702,3_703");
+    assert_eq!(form["image_layout"], "vertical");
+    let content: Value = serde_json::from_str(&form["content"]).unwrap();
+    assert_eq!(block_texts(&form["content"]), "前 后  ");
+    let image = &content["entityMap"]["1"]["data"];
+    assert_eq!(
+        (&image["id"], &image["caption"], &image["width"]),
+        (&json!("701"), &json!("图一"), &json!(8))
+    );
+    assert!(image["src"].as_str().unwrap().ends_with("/p701.webp"));
+
+    // 修改时沿用原有的图片，只上传新的。
+    let url = sent["url"].as_str().unwrap();
+    let kept = image["src"].as_str().unwrap();
+    let edited = format!(
+        "---\ntitle: 新题目\n---\n![改了图注]({kept})\n\n![]({}/pic.gif)",
+        w.url
+    );
+    std::fs::write(w.path("稿/改.md"), edited).unwrap();
+    let set = ["set", url, "--file", "稿/改.md"];
+    let planned = w.ok(&set);
+    assert_eq!(planned["images"].as_array().unwrap().len(), 1);
+    assert_eq!(w.posts().len(), posts.len());
+    let done = w.ok(&[&set[..], &["--apply"]].concat());
+    assert_eq!(done["outcome"], "applied");
+    let form = w.posts().pop().unwrap().1;
+    assert_eq!(form["title"], "新题目");
+    assert_eq!(form["image_ids"], "1_701,4_705");
+    let content: Value = serde_json::from_str(&form["content"]).unwrap();
+    assert_eq!(content["entityMap"]["1"]["data"]["caption"], "改了图注");
+    let undo = ["undo", done["batch"].as_str().unwrap(), "--apply"];
+    assert_eq!(w.ok(&undo)["outcome"], "applied");
+    let form = w.posts().pop().unwrap().1;
+    assert_eq!(form["image_ids"], "1_701,5_702,6_703");
+
+    // 长评的图片传到作品所在的站点。
+    let long = format!("{}![]({}/pic.gif)", "很长的评论。".repeat(30), w.url);
+    let review = article(&w, &long, &["评论", "--of", "4", "--apply"]);
+    assert_eq!(w.ok(&review)["outcome"], "applied");
+    let posts = w.posts();
+    assert_eq!(posts[posts.len() - 2].0, "/j/review/upload_image");
+}
+
+#[test]
+fn nothing_is_published_when_an_image_fails() {
+    let w = world_with_articles();
+    std::fs::write(w.path("bad.gif"), "GIF89a太花").unwrap();
+    std::fs::write(w.path("fake.png"), "文字").unwrap();
+    for image in ["没有.png", "fake.png"] {
+        let new = article(&w, &format!("![图]({image})"), &["日记"]);
+        let error = w.fails(&new, 2, "invalid_input");
+        assert!(error.contains(image), "{error}");
+    }
+    let gone = format!("![图]({}/没有这张)", w.url);
+    w.fails(
+        &article(&w, &gone, &["日记", "--apply"]),
+        2,
+        "invalid_input",
+    );
+    assert!(w.posts().is_empty());
+    let new = article(&w, "正文![图](bad.gif)", &["日记", "--apply"]);
+    let error = w.fails(&new, 1, "douban_api");
+    assert!(
+        error.contains("bad.gif") && error.contains("图片不合适"),
+        "{error}"
+    );
+    assert_eq!(w.posts().len(), 1, "只有上传，没有发表");
+    assert_eq!(w.ok(&["history"])["writes"], json!([]));
+}
+
+#[test]
+fn unsupported_formats_are_announced_in_the_preview() {
+    let w = world_with_articles();
+    std::fs::write(
+        w.path("a.md"),
+        "| 甲 | 乙 |\n|---|---|\n| 1 | 2 |\n\n$\\frac12$",
+    )
+    .unwrap();
+    let error = w.fails(&["new", "日记", "a.md"], 2, "invalid_input");
+    assert!(error.contains("--title"), "{error}");
+    let (code, shown) = w.run(&["new", "日记", "a.md", "--title", "标题"]);
+    assert_eq!(code, 0);
+    let notices = shown["notices"].to_string();
+    assert!(
+        notices.contains("表格") && notices.contains("frac12"),
+        "{shown:#}"
+    );
+}
+
+#[test]
+fn photos_in_old_diaries_have_addresses() {
+    let w = world_with_articles();
+    let note = json!({
+        "id": "23", "title": "游记", "user": {"type": "user", "id": "77", "name": "某人"},
+        "url": "https://www.douban.com/note/23/", "create_time": "2015-01-01 00:00:00",
+        "content": "<p>出发</p><div class=\"image-wrapper\"><img id=\"img_9\" class=\"x\"></div>",
+        "photos": [{"id": "9", "tag_name": "img_9", "description": "山\"上\"",
+            "image": {"large": {"url": "https://img1.doubanio.com/view/note/l/public/p9.jpg"}}}],
+    });
+    w.site.lock().unwrap().articles.push(("note", "23", note));
+    let shown = w.ok(&["show", "https://www.douban.com/note/23/"]);
+    assert_eq!(
+        shown["posts"][0]["text"],
+        "出发\n\n![山\"上\"](https://img1.doubanio.com/view/note/l/public/p9.jpg)"
+    );
 }
 
 fn outcomes(report: &Value) -> Vec<&str> {

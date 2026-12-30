@@ -567,7 +567,9 @@ pub fn check_comment_length(comment: &str) -> Result<()> {
 /// 豆瓣的标签内部不能有空白和标点。
 pub fn parse_tags(text: &str) -> Vec<String> {
     let mut tags: Vec<String> = Vec::new();
-    for tag in text.split(|c: char| c.is_whitespace() || matches!(c, ',' | '，' | '、')) {
+    for tag in text.split(|c: char| {
+        c.is_whitespace() || matches!(c, ',' | '，' | '、' | ';' | '；' | '|' | '｜')
+    }) {
         if !tag.is_empty() && !tags.iter().any(|t| t == tag) {
             tags.push(tag.to_string());
         }
@@ -575,14 +577,16 @@ pub fn parse_tags(text: &str) -> Vec<String> {
     tags
 }
 
-/// 接受 `2019`、`2019-05`、`2019-05-03`，分隔符也可以是 `/`（电子表格常会改写）。
+/// 接受 `2019`、`2019-05`、`2019-05-03`，分隔符也可以是 `/`（电子表格常会改写），或写成“2019年5月3日”。
 pub fn parse_done_date(text: &str) -> Result<String> {
     let bad = || {
         invalid(format!(
             "无法识别日期“{text}”，请用 2019、2019-05 或 2019-05-03；表格软件可能改写了日期，可把这一列设为文本格式"
         ))
     };
-    let parts: Vec<&str> = text.trim().split(['-', '/']).collect();
+    let plain = text.trim().replace(['年', '月'], "-");
+    let plain = plain.trim_end_matches(['日', '号', '-']);
+    let parts: Vec<&str> = plain.split(['-', '/']).map(str::trim).collect();
     let numbers: Option<Vec<u32>> = parts.iter().map(|p| p.parse().ok()).collect();
     let Some(numbers) = numbers else { return bad() };
     let (year, month, day) = match numbers[..] {
@@ -701,6 +705,9 @@ mod tests {
         assert_eq!(parse_done_date("2019").unwrap(), "2019");
         assert_eq!(parse_done_date("2019/5").unwrap(), "2019-05");
         assert_eq!(parse_done_date("2019/5/3").unwrap(), "2019-05-03");
+        assert_eq!(parse_done_date("2019年").unwrap(), "2019");
+        assert_eq!(parse_done_date("2019年5月").unwrap(), "2019-05");
+        assert_eq!(parse_done_date("2019年5月3日").unwrap(), "2019-05-03");
         for bad in ["2019-02-30", "去年", "9998", "2019-1-1-1"] {
             assert!(parse_done_date(bad).is_err(), "{bad}");
         }
@@ -709,7 +716,7 @@ mod tests {
     #[test]
     fn tags_split_on_common_separators() {
         assert_eq!(
-            parse_tags("经济，历史 经济、小说"),
+            parse_tags("经济，历史；经济、小说"),
             ["经济", "历史", "小说"]
         );
     }

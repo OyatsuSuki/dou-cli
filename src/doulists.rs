@@ -11,7 +11,7 @@ use dou_cli::doulist::{Content, Doulist, Item, ItemKey, doulist_id};
 use dou_cli::error::{Error, Result, invalid};
 use dou_cli::model::{Record, Work, WorkKind, section_label};
 use dou_cli::plan::{self, Cells};
-use dou_cli::post::PostLink;
+use dou_cli::post::{PostKind, PostLink};
 use serde::Serialize;
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
@@ -227,6 +227,7 @@ impl App {
 
     pub fn list_items(&self, id: &str, args: &ListArgs) -> Result<Output> {
         let (works, posts) = KindArgs::split(&args.filter.kinds.kind)?;
+        let posts = with_annotations(posts);
         let contents = self.douban()?.doulist(id)?;
         let marked = self.marked()?;
         let mut table = new_table(&["类型", "标题", "作者", "我的记录", "附言", "加入时间"]);
@@ -301,6 +302,7 @@ impl App {
         output: OutputArgs,
     ) -> Result<Output> {
         let (kinds, posts) = KindArgs::split(&kinds.kind)?;
+        let posts = with_annotations(posts);
         if !posts.is_empty() && !kinds.is_empty() {
             return invalid("作品和文章要分开导出，--kind 不能混写");
         }
@@ -418,4 +420,12 @@ fn may_be(kind: WorkKind, work: &Work, record: Option<&Record>) -> bool {
 
 fn unavailable_notice(count: usize) -> Option<String> {
     (count > 0).then(|| format!("另有 {count} 条已被删除或没有权限查看，没有列出"))
+}
+
+/// 在豆列里，“社区”也包括读书笔记。
+fn with_annotations(mut kinds: Vec<PostKind>) -> Vec<PostKind> {
+    if PostKind::COMMUNITY.iter().all(|kind| kinds.contains(kind)) {
+        kinds = PostKind::ALL.to_vec();
+    }
+    kinds
 }

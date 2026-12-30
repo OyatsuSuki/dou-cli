@@ -3,7 +3,7 @@
 use crate::App;
 use crate::actions::{MAX_TARGETS, shorten, unsure};
 use crate::cli::{EditArgs, EffectArgs, WriteArgs};
-use crate::create::{MIN_REVIEW, read_article};
+use crate::create::{MIN_REVIEW, list_images, read_article};
 use crate::doulists::MAX_NAME;
 use crate::output::{Output, new_table, outcome_label};
 use dou_cli::apply::Outcome;
@@ -11,6 +11,7 @@ use dou_cli::douban::Douban;
 use dou_cli::doulist::{Content, Item, Settings};
 use dou_cli::engage::Target;
 use dou_cli::error::{Error, Result, invalid};
+use dou_cli::images::{Upload, prepare};
 use dou_cli::post::{PostKind, PostLink, normalize};
 use dou_cli::publish::Own;
 use dou_cli::revise::Version;
@@ -18,6 +19,7 @@ use dou_cli::richtext::RichText;
 use dou_cli::store::{Action, ActionLog, new_batch};
 use serde::Serialize;
 use serde_json::{Value, json};
+use std::cell::RefCell;
 use std::path::PathBuf;
 
 /// 要删除的一项。
@@ -57,8 +59,16 @@ struct Revision {
     what: String,
     log: ActionLog,
     differences: Vec<Difference>,
-    /// 换上的正文。
+    /// 换上的正文，和其中要上传的图片。
     new_text: Option<String>,
+    uploads: Vec<Upload>,
+    notices: Vec<String>,
+}
+
+/// 改动一篇文章时，除了新内容之外要知道的。
+#[derive(Default)]
+struct Change {
+    uploads: Vec<Upload>,
     notices: Vec<String>,
 }
 
@@ -255,25 +265,40 @@ impl App {
                 if edit.about.is_some() {
                     return invalid("--about 是豆列的介绍，文章的正文用 --file 修改");
                 }
-                let text = edit.file.as_deref().map(read_article).transpose()?;
-                self.save_article(&douban, link, write, text.clone(), |new| {
-                    if let Some(title) = title {
-                        new.title = title.into();
-                    }
-                    if let Some(text) = &text {
-                        let content = RichText::from_markdown(text)?;
-                        let length = content.length();
-                        if length == 0 {
+                let file = edit.file.as_deref().map(read_article).transpose()?;
+                let text = file.as_ref().map(|(text, _)| text.clone());
+                self.save_article(&douban, link, write, text, |new, has_title| {
+                    let mut change = Change::default();
+                    if let Some((text, folder)) = &file {
+                        let mut article = RichText::from_markdown(text)?;
+                        // 没有另写标题时，属性区里写了就用，否则照旧。广播没有标题。
+                        if has_title {
+                            let title = title.or(article.front_title()).unwrap_or(&new.title);
+                            let title = title.to_string();
+                            article.take_title(Some(&title));
+                            new.title = title;
+                        } else if let Some(title) = title {
+                            new.title = title.into();
+                        }
+                        if article.is_empty() {
                             return invalid("正文是空的。要删除文章，请用 dou delete");
                         }
+                        let length = article.length();
                         if link.kind == PostKind::Review && length < MIN_REVIEW {
                             return invalid(format!(
                                 "豆瓣要求长评至少 {MIN_REVIEW} 字，现在是 {length} 字"
                             ));
                         }
-                        new.content = json!(content);
+                        (new.content, change.uploads) =
+                            prepare(&article, folder, Some(&new.content))?;
+                        change.notices = article.notices();
+                    } else if let Some(title) = title {
+                        new.title = title.into();
                     }
-                    private.map_or(Ok(()), |private| new.set_private(private))
+                    if let Some(private) = private {
+                        new.set_private(private)?;
+                    }
+                    Ok(change)
                 })
             }
             Own::Reply(..) => invalid("豆瓣的回复不能修改，只能用 dou delete 删除后重新回复"),
@@ -296,9 +321,9 @@ impl App {
             Own::Post(link) => {
                 let before: Version = serde_json::from_value(before.clone())?;
                 let text = before.text();
-                self.save_article(&douban, link, write, Some(text), |new| {
+                self.save_article(&douban, link, write, Some(text), |new, _| {
                     *new = before;
-                    Ok(())
+                    Ok(Change::default())
                 })
             }
             _ => invalid("这次修改不能撤销"),
@@ -329,6 +354,7 @@ impl App {
                 Difference::new("可见范围", visible(now.private), visible(new.private)),
             ],
             new_text: None,
+            uploads: Vec::new(),
             notices: opening(now.private, new.private),
         };
         self.revise(
@@ -344,14 +370,14 @@ impl App {
         )
     }
 
-    /// `text` 是换上的正文，`change` 把现在的内容改成想要的样子。
+    /// `text` 是换上的正文，`change` 把现在的内容改成想要的样子，它还会知道这篇有没有标题。
     fn save_article(
         &self,
         douban: &Douban,
         link: &PostLink,
         write: &WriteArgs,
         text: Option<String>,
-        change: impl FnOnce(&mut Version) -> Result<()>,
+        change: impl FnOnce(&mut Version, bool) -> Result<Change>,
     ) -> Result<Output> {
         let post = douban.article(link)?.post;
         if post.author.id != self.session()?.user_id {
@@ -360,11 +386,21 @@ impl App {
         let article = douban.editable(link)?;
         let now = &article.now;
         let mut new = now.clone();
-        change(&mut new)?;
+        let Change {
+            uploads,
+            mut notices,
+        } = change(&mut new, article.has_title())?;
         if new.title != now.title && !article.has_title() {
             return invalid("广播没有标题，只能修改正文和可见范围");
         }
         article.check(&new)?;
+        let album = match uploads[..] {
+            [] => None,
+            _ => Some(article.album()?),
+        };
+        if let (Some(before), Some(after)) = (now.is_private(), new.is_private()) {
+            notices.extend(opening(before, after));
+        }
         let is_rewritten = new.content != now.content;
         let mut differences = vec![Difference::new("标题", &now.title, &new.title)];
         if let (Some(before), Some(after)) = (now.is_private(), new.is_private()) {
@@ -391,20 +427,28 @@ impl App {
             },
             differences,
             new_text: text.filter(|_| is_rewritten),
-            notices: match (now.is_private(), new.is_private()) {
-                (Some(before), Some(after)) => opening(before, after),
-                _ => Vec::new(),
-            },
+            uploads: uploads.clone(),
+            notices,
         };
+        // 上传之后才有图片的信息，保存和核对时都要用。
+        let new = RefCell::new(new);
         self.revise(
             revision,
             write,
-            || douban.revise(link, &article, &new),
             || {
-                let saved = douban.editable(link)?.now;
-                Ok(saved.title == new.title
-                    && saved.access == new.access
-                    && normalize(&saved.text()) == normalize(&new.text()))
+                let mut new = new.borrow_mut();
+                if let Some(album) = &album {
+                    douban.upload_images(&mut new.content, &uploads, album)?;
+                }
+                douban.revise(link, &article, &new)
+            },
+            || {
+                let (saved, new) = (douban.editable(link)?.now, new.borrow());
+                Ok(
+                    saved.title == new.title
+                        && saved.access == new.access
+                        && saved.reads_like(&new),
+                )
             },
         )
     }
@@ -423,13 +467,17 @@ impl App {
             mut log,
             mut differences,
             new_text,
+            uploads,
             notices: warnings,
         } = revision;
         let (apply, mut notices) = self.may_write(key, write)?;
         notices.extend(warnings);
         differences.retain(|d| d.before != d.after);
         let list = differences.iter().map(Difference::describe);
-        let list = list.chain(new_text.iter().map(|_| "正文换成新的".to_string()));
+        let list = list.chain(new_text.iter().map(|_| match uploads.len() {
+            0 => "正文换成新的".to_string(),
+            count => format!("正文换成新的，上传 {count} 张图片"),
+        }));
         let changes = list.collect::<Vec<_>>().join("；");
         let mut data = json!({
             "applied": apply, "action": Action::Edit.as_str(), "what": what, "url": log.url,
@@ -441,6 +489,9 @@ impl App {
         let shown = shown.map_or(String::new(), |text| format!("\n\n{text}"));
         if let Some(text) = &new_text {
             data["text"] = json!(text);
+        }
+        if !uploads.is_empty() {
+            data["images"] = list_images(&uploads);
         }
         let mut outcome = Outcome::Planned;
         let mut text = format!("将修改{what}：{changes}{shown}");

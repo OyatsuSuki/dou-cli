@@ -74,10 +74,17 @@ impl Table {
     }
 
     fn from_csv(text: &str) -> Result<Self> {
+        // Windows 的换行会让行号数错。
+        let text = text.trim_start_matches('\u{feff}').replace("\r\n", "\n");
+        // 有的表格软件用分号或制表符分隔。
+        let first = text.lines().next().unwrap_or_default();
+        let count = |mark: &u8| first.bytes().filter(|b| b == mark).count();
+        let delimiter = b";\t,".iter().copied().max_by_key(count);
         let mut csv = csv::ReaderBuilder::new()
             .flexible(true)
+            .delimiter(delimiter.unwrap_or(b','))
             .trim(csv::Trim::All)
-            .from_reader(text.trim_start_matches('\u{feff}').as_bytes());
+            .from_reader(text.as_bytes());
         let header = csv.headers()?.iter().map(str::to_string).collect();
         let mut rows = Vec::new();
         for row in csv.records() {
@@ -220,4 +227,23 @@ pub fn choices(list: &[&str], message: &str) -> std::result::Result<DataValidati
 
 pub fn xlsx_error(e: XlsxError) -> Error {
     Error::Io(std::io::Error::other(e))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn tables_from_other_programs_are_read_the_same() {
+        for text in [
+            "id,note\n1,甲\n2,\"a,b\"\n",
+            "\u{feff}id;note\r\n1;甲\r\n2;a,b\r\n",
+            "id\tnote\r\n1\t甲\r\n2\ta,b\r\n",
+        ] {
+            let table = Table::from_csv(text).unwrap();
+            let lines: Vec<_> = table.rows.iter().map(|r| r.line).collect();
+            assert_eq!((table.header.len(), lines), (2, vec![2, 3]), "{text:?}");
+            assert_eq!(table.rows[1].cells, ["2", "a,b"]);
+        }
+    }
 }

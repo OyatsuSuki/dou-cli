@@ -66,7 +66,8 @@ pub enum Command {
         write: WriteArgs,
     },
     /// 新建豆列，或发表日记、广播、帖子、评论，转发文章。
-    /// 正文写 Markdown，可以有小标题、加粗、列表、引用和链接，不能有图片
+    /// 正文写 Markdown，可以有小标题、加粗、列表、引用、链接和图片，
+    /// 图片可以是本机的文件或网址。表格、脚注和公式会换成文字来写
     #[command(subcommand)]
     New(NewCommand),
     /// 把作品或文章加进自己的豆列，不发广播。已经在里面的，只更新附言
@@ -441,9 +442,9 @@ pub enum NewCommand {
 pub struct ArticleArgs {
     /// 正文的 Markdown 文件，- 表示从标准输入读取
     pub file: String,
-    /// 标题
+    /// 标题；省略时用正文开头的 # 标题
     #[arg(long)]
-    pub title: String,
+    pub title: Option<String>,
 }
 
 #[derive(Args)]
