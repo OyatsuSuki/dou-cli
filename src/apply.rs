@@ -15,6 +15,8 @@ pub struct Change {
     pub expect_rev: Option<String>,
     pub target: Target,
     pub read_date: Option<String>,
+    /// 这一项是否发广播；`None` 按 `Effects` 处理。
+    pub broadcast: Option<bool>,
 }
 
 #[derive(Debug, Clone)]
@@ -49,6 +51,8 @@ pub struct Row {
     pub outcome: Outcome,
     pub before: Option<EditState>,
     pub after: Option<EditState>,
+    /// 写入时是否发广播。
+    pub broadcast: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub read_date: Option<String>,
     pub marked_at_before: Option<String>,
@@ -63,7 +67,6 @@ pub struct Report {
     pub applied: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub batch: Option<String>,
-    pub broadcast: bool,
     pub rows: Vec<Row>,
     /// 提前停下的原因。
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -122,6 +125,7 @@ impl Engine<'_> {
             match self.decide(change, before.as_ref()) {
                 Ok(Step::Write(after)) => {
                     row.outcome = Outcome::Planned;
+                    row.broadcast = self.broadcasts(change);
                     row.after = after;
                 }
                 Ok(Step::Skip(outcome)) => row.outcome = outcome,
@@ -135,7 +139,6 @@ impl Engine<'_> {
         Ok(Report {
             applied: false,
             batch: None,
-            broadcast: self.effects.broadcast,
             rows,
             stopped: None,
             stop_error: None,
@@ -172,7 +175,6 @@ impl Engine<'_> {
         let mut report = Report {
             applied: true,
             batch: None,
-            broadcast: self.effects.broadcast,
             rows: Vec::new(),
             stopped: None,
             stop_error: None,
@@ -220,6 +222,7 @@ impl Engine<'_> {
             Step::Write(after) => after,
         };
         row.after = after.clone();
+        row.broadcast = self.broadcasts(change);
         let seq = self.store.begin_write(&WriteLog {
             batch: batch.into(),
             at: now(),
@@ -235,7 +238,7 @@ impl Engine<'_> {
         })?;
 
         let written = match &after {
-            Some(state) => self.douban.write(kind, id, state, self.effects.broadcast),
+            Some(state) => self.douban.write(kind, id, state, row.broadcast),
             None => self.douban.delete(kind, id),
         };
         if let Err(e) = written {
@@ -277,6 +280,11 @@ impl Engine<'_> {
                 Err(e)
             }
         }
+    }
+
+    /// 单本的选择优先于整批的设置。
+    fn broadcasts(&self, change: &Change) -> bool {
+        change.broadcast.unwrap_or(self.effects.broadcast)
     }
 
     fn save_read_date(&self, change: &Change) -> Result<()> {
@@ -375,6 +383,7 @@ fn new_row(change: &Change, before: Option<&Record>) -> Row {
         outcome: Outcome::Pending,
         before: before.map(|r| r.state.clone()),
         after: None,
+        broadcast: false,
         read_date: change.read_date.clone(),
         marked_at_before: before.and_then(|r| r.marked_at.clone()),
         marked_at_after: None,

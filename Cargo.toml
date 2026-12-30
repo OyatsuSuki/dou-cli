@@ -1,6 +1,6 @@
 [package]
 name = "dou-cli"
-version = "0.1.0"
+version = "0.1.1"
 edition = "2024"
 rust-version = "1.89"
 description = "豆瓣个人记录命令行工具，默认输出 JSON 供 AI agent 使用"

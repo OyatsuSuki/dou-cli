@@ -1,7 +1,7 @@
 use crate::apply::{Change, Target};
 use crate::error::{Error, Result, invalid};
 use crate::model::{Patch, Record, Status, WorkKind, parse_read_date, parse_tags};
-use calamine::{Data, DataType, Reader};
+use calamine::{Color, Data, DataType, Reader};
 use rust_xlsxwriter::{
     ConditionalFormatFormula, DataValidation, Format, FormatAlign, Workbook, XlsxError,
 };
@@ -21,15 +21,16 @@ const CURRENT: [&str; 11] = [
     "tags",
     "rev",
 ];
-const EDITABLE: [&str; 5] = [
+const EDITABLE: [&str; 6] = [
     "new_status",
     "new_rating",
     "new_comment",
     "new_tags",
     "read_date",
+    "broadcast",
 ];
 /// Excel 清单的列：内部名称、表头、宽度。可改列紧跟在书的基本信息后面，方便填写。
-const SHEET: [(&str, &str, f64); 16] = [
+const SHEET: [(&str, &str, f64); 17] = [
     ("title", "书名", 38.0),
     ("authors", "作者", 20.0),
     ("press", "出版社", 18.0),
@@ -39,6 +40,7 @@ const SHEET: [(&str, &str, f64); 16] = [
     ("new_comment", "新短评", 32.0),
     ("new_tags", "新标签", 18.0),
     ("read_date", "读过日期", 12.0),
+    ("broadcast", "发广播", 8.0),
     ("status", "现状态", 8.0),
     ("rating", "现评分", 8.0),
     ("comment", "现短评", 28.0),
@@ -47,6 +49,16 @@ const SHEET: [(&str, &str, f64); 16] = [
     ("id", "ID", 11.0),
     ("rev", "版本标记", 20.0),
 ];
+/// 从文件读出的修改清单。
+pub struct Plan {
+    pub changes: Vec<Change>,
+    /// 有多少行的状态是按单元格颜色认出来的。
+    pub by_color: usize,
+}
+
+/// 勾选框用字符表示：Excel 自带的勾选框在 OnlyOffice 等软件里只会显示 TRUE 和 FALSE。
+const UNCHECKED: &str = "☐";
+const CHECKED: &str = "☑";
 /// 填在可改列里表示清空。
 const CLEAR: &str = "-";
 
@@ -97,12 +109,12 @@ fn finish(csv: csv::Writer<Vec<u8>>) -> Result<String> {
 }
 
 /// Excel 清单：状态和评分用下拉框，选好状态后整行变色。
-/// 颜色由状态文字决定，执行时只读文字。
-pub fn write_plan_xlsx(records: &[Record]) -> Result<Vec<u8>> {
-    build_sheet(records).map_err(|e| Error::Io(std::io::Error::other(e)))
+/// `broadcast` 决定“发广播”一开始是否勾选。
+pub fn write_plan_xlsx(records: &[Record], broadcast: bool) -> Result<Vec<u8>> {
+    build_sheet(records, broadcast).map_err(|e| Error::Io(std::io::Error::other(e)))
 }
 
-fn build_sheet(records: &[Record]) -> std::result::Result<Vec<u8>, XlsxError> {
+fn build_sheet(records: &[Record], broadcast: bool) -> std::result::Result<Vec<u8>, XlsxError> {
     let mut book = Workbook::new();
     let sheet = book.add_worksheet().set_name("修改清单")?;
     // 文本格式防止表格软件把日期和 ID 改写成别的样子。
@@ -110,6 +122,10 @@ fn build_sheet(records: &[Record]) -> std::result::Result<Vec<u8>, XlsxError> {
         .set_num_format("@")
         .set_align(FormatAlign::Top);
     let wrap = text.clone().set_text_wrap();
+    let checkbox = text
+        .clone()
+        .set_align(FormatAlign::Center)
+        .set_font_size(14);
     let head = Format::new().set_bold().set_background_color("E8E4DA");
     let head_editable = Format::new().set_bold().set_background_color("F6D98B");
     let column = |name: &str| SHEET.iter().position(|c| c.0 == name).unwrap_or(0) as u16;
@@ -141,6 +157,8 @@ fn build_sheet(records: &[Record]) -> std::result::Result<Vec<u8>, XlsxError> {
         for name in EDITABLE {
             sheet.write_blank(row, column(name), &wrap)?;
         }
+        let mark = if broadcast { CHECKED } else { UNCHECKED };
+        sheet.write_string_with_format(row, column("broadcast"), mark, &checkbox)?;
     }
 
     let last = (records.len() as u32).max(1);
@@ -166,6 +184,10 @@ fn build_sheet(records: &[Record]) -> std::result::Result<Vec<u8>, XlsxError> {
     )?;
     sheet.add_data_validation(1, rating, last, rating, &ratings)?;
 
+    let broadcast = column("broadcast");
+    let yes_no = choices(&[CHECKED, UNCHECKED], "请选 ☑ 或 ☐")?;
+    sheet.add_data_validation(1, broadcast, last, broadcast, &yes_no)?;
+
     let letter = char::from(b'A' + status as u8);
     for (status, color) in [
         (Status::Done, "CFE8CF"),
@@ -184,7 +206,8 @@ fn build_sheet(records: &[Record]) -> std::result::Result<Vec<u8>, XlsxError> {
 }
 
 /// 按扩展名读取 CSV 或 Excel 清单。
-pub fn read_plan_file(file: &Path) -> Result<Vec<Change>> {
+pub fn read_plan_file(file: &Path) -> Result<Plan> {
+    let mut by_color = 0;
     let cannot_read = |e: String| Error::Invalid(format!("无法读取清单 {}：{e}", file.display()));
     let extension = file
         .extension()
@@ -198,9 +221,20 @@ pub fn read_plan_file(file: &Path) -> Result<Vec<Change>> {
             .worksheet_range_at(0)
             .ok_or_else(|| cannot_read("没有工作表".into()))?
             .map_err(|e| cannot_read(e.to_string()))?;
-        let mut rows = range
+        let mut rows: Vec<Vec<String>> = range
             .rows()
-            .map(|row| row.iter().map(cell_text).collect::<Vec<_>>());
+            .map(|row| row.iter().map(cell_text).collect())
+            .collect();
+        let sheet = book.sheet_names().swap_remove(0);
+        let styles = book
+            .worksheet_style(&sheet)
+            .map_err(|e| cannot_read(e.to_string()))?;
+        let (top, left) = range.start().unwrap_or_default();
+        by_color = fill_status_from_color(&mut rows, |row, column| {
+            let style = styles.get((top + row as u32, left + column as u32))?;
+            style.fill.as_ref()?.get_color()
+        })?;
+        let mut rows = rows.into_iter();
         let header = rows.next().unwrap_or_default();
         read_rows(
             &header,
@@ -215,10 +249,65 @@ pub fn read_plan_file(file: &Path) -> Result<Vec<Change>> {
     };
     if changes.is_empty() {
         return invalid(
-            "清单里没有填写任何改动。请在“新状态”（new_status）等列里填写文字；单元格颜色不会被读取，存成 CSV 时颜色还会丢失",
+            "清单里没有填写任何改动。请在“新状态”（new_status）等列里填写，或在 .xlsx 清单的“新状态”格子里涂色：绿色为读过，蓝色为在读。存成 CSV 会丢失颜色",
         );
     }
-    Ok(changes)
+    Ok(Plan { changes, by_color })
+}
+
+/// “新状态”没有文字但涂了色时，按颜色填上状态，返回认出的行数。
+fn fill_status_from_color(
+    rows: &mut [Vec<String>],
+    color_at: impl Fn(usize, usize) -> Option<Color>,
+) -> Result<usize> {
+    let is_status = |name: &String| name == "新状态" || name == "new_status";
+    let Some(column) = rows.first().and_then(|h| h.iter().position(is_status)) else {
+        return Ok(0);
+    };
+    let mut count = 0;
+    let mut unknown = Vec::new();
+    for (i, row) in rows.iter_mut().enumerate().skip(1) {
+        let Some(color) = color_at(i, column).filter(|_| row[column].is_empty()) else {
+            continue;
+        };
+        match status_of_color(&color) {
+            Some(Ok(status)) => {
+                row[column] = status.label().into();
+                count += 1;
+            }
+            Some(Err(())) => unknown.push((i + 1).to_string()),
+            None => {}
+        }
+    }
+    if !unknown.is_empty() {
+        return invalid(format!(
+            "第 {} 行的“新状态”涂了无法识别的颜色。绿色为读过，蓝色为在读；也可以直接填写文字",
+            unknown.join("、")
+        ));
+    }
+    Ok(count)
+}
+
+/// 白、灰、黑不算标记；绿和蓝之外的颜色不猜。
+fn status_of_color(color: &Color) -> Option<std::result::Result<Status, ()>> {
+    let [r, g, b] = [color.red, color.green, color.blue].map(f64::from);
+    let (max, min) = (r.max(g).max(b), r.min(g).min(b));
+    if max - min < 16.0 {
+        return None;
+    }
+    let hue = 60.0
+        * if max == r {
+            ((g - b) / (max - min)).rem_euclid(6.0)
+        } else if max == g {
+            (b - r) / (max - min) + 2.0
+        } else {
+            (r - g) / (max - min) + 4.0
+        };
+    Some(match hue {
+        75.0..170.0 => Ok(Status::Done),
+        185.0..255.0 => Ok(Status::Doing),
+        _ => Err(()),
+    })
 }
 
 fn cell_text(cell: &Data) -> String {
@@ -313,6 +402,7 @@ fn read_row<'a>(cell: &impl Fn(&str) -> &'a str) -> Result<Option<Change>> {
         private: None,
     };
     let read_date = filled("read_date").map(parse_read_date).transpose()?;
+    let broadcast = filled("broadcast").map(parse_checkbox).transpose()?;
     if patch.is_empty() && read_date.is_none() {
         return Ok(None);
     }
@@ -325,7 +415,16 @@ fn read_row<'a>(cell: &impl Fn(&str) -> &'a str) -> Result<Option<Change>> {
         expect_rev: filled("rev").map(str::to_string),
         target: Target::Patch(patch),
         read_date,
+        broadcast,
     }))
+}
+
+fn parse_checkbox(text: &str) -> Result<bool> {
+    match text.to_lowercase().as_str() {
+        CHECKED | "✓" | "✔" | "√" | "x" | "1" | "true" | "是" => Ok(true),
+        UNCHECKED | "0" | "false" | "否" => Ok(false),
+        _ => invalid(format!("发广播“{text}”应为 ☑ 或 ☐")),
+    }
 }
 
 pub fn check_id(id: &str) -> Result<()> {

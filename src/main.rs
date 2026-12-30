@@ -7,7 +7,7 @@ use dou_cli::error::{Error, Result, invalid};
 use dou_cli::login::login_by_qr;
 use dou_cli::model::{EditState, Patch, Record, Status, WorkKind, parse_read_date, parse_tags};
 use dou_cli::paths::Paths;
-use dou_cli::plan;
+use dou_cli::plan::{self, Plan};
 use dou_cli::session::Session;
 use dou_cli::store::{Filter, Store};
 use dou_cli::update::{self, Updater};
@@ -362,7 +362,7 @@ fn dispatch(app: &mut App, command: Command) -> Result<Output> {
                 }
             };
             let content = match output.extension().and_then(|e| e.to_str()) {
-                Some("xlsx") => plan::write_plan_xlsx(&records)?,
+                Some("xlsx") => plan::write_plan_xlsx(&records, app.config.broadcast()?)?,
                 Some("csv") => plan::write_plan(&records)?.into_bytes(),
                 _ => return invalid("清单文件要以 .xlsx 或 .csv 结尾"),
             };
@@ -584,7 +584,10 @@ impl App {
         } else {
             file
         };
-        let mut changes = plan::read_plan_file(file)?;
+        let Plan {
+            mut changes,
+            by_color,
+        } = plan::read_plan_file(file)?;
         let store = self.store()?;
         for change in &mut changes {
             let Some(local) = store.record(KIND, &change.id)? else {
@@ -596,7 +599,13 @@ impl App {
             change.expect_rev.get_or_insert_with(|| local.state.rev());
         }
         let effects = self.effects(effects)?;
-        self.write("write_batch", changes, write, effects, false)
+        let mut out = self.write("write_batch", changes, write, effects, false)?;
+        if by_color > 0 {
+            out.notices.push(format!(
+                "有 {by_color} 本按“新状态”格子的颜色识别：绿色为读过，蓝色为在读"
+            ));
+        }
+        Ok(out)
     }
 
     fn set(
@@ -625,6 +634,7 @@ impl App {
             expect_rev: None,
             target: Target::Patch(patch),
             read_date,
+            broadcast: None,
         };
         let effects = self.effects(effects)?;
         self.write_live("write_single", vec![change], write, effects)
@@ -832,6 +842,7 @@ fn exact_change(
         expect_rev,
         target: Target::Exact(target),
         read_date: None,
+        broadcast: None,
     }
 }
 
@@ -847,7 +858,11 @@ fn first_time_notice(key: &str) -> String {
     )
 }
 
-fn report_output(report: Report, notices: Vec<String>) -> Output {
+fn report_output(report: Report, mut notices: Vec<String>) -> Output {
+    let broadcasts = report.rows.iter().filter(|r| r.broadcast).count();
+    if !report.applied && broadcasts > 0 {
+        notices.push(format!("其中 {broadcasts} 本会发广播，关注你的人能看到"));
+    }
     let mut table = new_table(&["ID", "书名", "结果", "改动", "说明"]);
     for row in &report.rows {
         table.add_row([
@@ -857,7 +872,12 @@ fn report_output(report: Report, notices: Vec<String>) -> Output {
             &if row.outcome == Outcome::Unchanged {
                 String::new()
             } else {
-                describe(row.before.as_ref(), row.after.as_ref())
+                let change = describe(row.before.as_ref(), row.after.as_ref());
+                if row.broadcast {
+                    format!("{change}\n发广播")
+                } else {
+                    change
+                }
             },
             row.error.as_deref().unwrap_or_default(),
         ]);

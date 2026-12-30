@@ -525,18 +525,20 @@ fn interrupted_plan_resumes_without_repeating_writes() {
 
 /// 像用户在表格软件里那样，在导出的清单里把几本书改为读过。
 fn fill_status(csv: &str, ids: &[&str]) -> String {
-    let mut lines = csv.lines();
-    let header = lines.next().unwrap();
-    assert!(header.ends_with("rev,new_status,new_rating,new_comment,new_tags,read_date"));
-    let mut out = format!("{header}\n");
-    for line in lines {
-        let id = line.split(',').next().unwrap();
-        match line.strip_suffix(",,,,,") {
-            Some(rest) if ids.contains(&id) => out.push_str(&format!("{rest},读过,,,,\n")),
-            _ => out.push_str(&format!("{line}\n")),
+    let mut reader = csv::Reader::from_reader(csv.trim_start_matches('\u{feff}').as_bytes());
+    let header = reader.headers().unwrap().clone();
+    let column = |name| header.iter().position(|h| h == name).unwrap();
+    let (id, status) = (column("id"), column("new_status"));
+    let mut out = csv::Writer::from_writer(Vec::new());
+    out.write_record(&header).unwrap();
+    for row in reader.records() {
+        let mut row: Vec<String> = row.unwrap().iter().map(str::to_string).collect();
+        if ids.contains(&row[id].as_str()) {
+            row[status] = "读过".into();
         }
+        out.write_record(&row).unwrap();
     }
-    out
+    String::from_utf8(out.into_inner().unwrap()).unwrap()
 }
 
 #[test]
@@ -947,6 +949,43 @@ fn an_excel_plan_is_read_like_a_csv_plan() {
     let message = w.fails(&["plan", "run", name], 2, "invalid_input");
     assert!(message.contains("颜色"), "{message}");
 
+    // 只涂色不填文字：绿色为读过，蓝色为在读，白色不算，文字优先。
+    let colored = |cells: &[(&str, u32, &str)]| {
+        let mut book = rust_xlsxwriter::Workbook::new();
+        let sheet = book.add_worksheet();
+        sheet.write_row(0, 0, ["ID", "新状态"]).unwrap();
+        for (row, (id, color, text)) in (1..).zip(cells) {
+            let fill = rust_xlsxwriter::Format::new().set_background_color(*color);
+            sheet.write_string(row, 0, *id).unwrap();
+            sheet
+                .write_string_with_format(row, 1, *text, &fill)
+                .unwrap();
+        }
+        book.save(w.path("colored.xlsx")).unwrap();
+    };
+    colored(&[
+        ("1", 0x00B050, ""),
+        ("2", 0x00B0F0, ""),
+        ("3", 0xFFFFFF, ""),
+        ("4", 0x00B050, "在读"),
+    ]);
+    let preview = w.ok(&["plan", "run", "colored.xlsx"]);
+    let planned: Vec<_> = preview["rows"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|r| {
+            (
+                r["id"].as_str().unwrap(),
+                r["after"]["status"].as_str().unwrap(),
+            )
+        })
+        .collect();
+    assert_eq!(planned, [("1", "done"), ("2", "doing"), ("4", "doing")]);
+    colored(&[("1", 0x00B050, ""), ("2", 0xFF0000, "")]);
+    let message = w.fails(&["plan", "run", "colored.xlsx"], 2, "invalid_input");
+    assert!(message.contains("第 3 行"), "{message}");
+
     // 像表格软件那样保存：评分是数字，日期是日期单元格。
     let mut book = rust_xlsxwriter::Workbook::new();
     let sheet = book.add_worksheet();
@@ -981,4 +1020,35 @@ fn an_excel_plan_is_read_like_a_csv_plan() {
     assert_eq!(first["status"], "done");
     assert_eq!(first["tags"], json!(["经济", "重读"]));
     assert_eq!(w.live("2")["status"], "doing");
+}
+
+#[test]
+fn each_book_can_choose_whether_to_broadcast() {
+    let w = World::new();
+    w.plan("id,new_status,broadcast\n1,done,☑\n2,done,☐\n3,done,\n");
+    let accept = ["--on-date-change", "accept"];
+    let run = |extra: &[&str]| {
+        let args = [&["plan", "run", "plan.csv"], extra, &accept].concat();
+        w.ok(&args)
+    };
+    let flags = |data: &Value| -> Vec<bool> {
+        let rows = data["rows"].as_array().unwrap();
+        rows.iter()
+            .map(|r| r["broadcast"].as_bool().unwrap())
+            .collect()
+    };
+    assert_eq!(flags(&run(&[])), [true, false, false]);
+    assert_eq!(flags(&run(&["--broadcast"])), [true, false, true]);
+
+    run(&["--apply"]);
+    let sent: Vec<_> = w
+        .posts()
+        .iter()
+        .map(|(_, form)| form["sync_douban"].clone())
+        .collect();
+    assert_eq!(sent.len(), 3);
+    assert!(sent[0] != sent[1] && sent[1] == sent[2], "{sent:?}");
+
+    w.plan("id,new_status,broadcast\n1,wish,也许\n");
+    w.fails(&["plan", "run", "plan.csv"], 2, "invalid_input");
 }
