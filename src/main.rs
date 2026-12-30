@@ -1,21 +1,29 @@
-use clap::{Args, Parser, Subcommand};
-use comfy_table::Table;
-use dou_cli::apply::{Change, Effects, Engine, Outcome, Report, Target};
+mod cli;
+mod output;
+mod search;
+
+use clap::Parser;
+use cli::*;
+use dou_cli::apply::{Change, Effects, Engine, Report, Target};
 use dou_cli::config::{Config, DatePolicy, KEYS, WriteMode};
 use dou_cli::douban::{Douban, PAGE_SIZE};
 use dou_cli::error::{Error, Result, invalid};
 use dou_cli::login::login_by_qr;
-use dou_cli::model::{EditState, Patch, Record, Status, WorkKind, parse_read_date, parse_tags};
+use dou_cli::model::{
+    EditState, Patch, Record, Reference, Status, Work, WorkKind, parse_read_date, parse_tags,
+    rev_of,
+};
 use dou_cli::paths::Paths;
-use dou_cli::plan::{self, Plan, Prefill, UNSURE};
+use dou_cli::plan::{self, Cells, Plan, UNSURE};
 use dou_cli::session::Session;
 use dou_cli::stats::{self, Dimension};
 use dou_cli::store::{Filter, Store};
 use dou_cli::tagging::{self, Details, Group, Tag};
 use dou_cli::tagtable;
 use dou_cli::update::{self, Updater};
+use output::*;
 use serde_json::{Value, json};
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet};
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
@@ -30,321 +38,7 @@ const EXACT: Effects = Effects {
     allow_new_tags: true,
 };
 
-const NO_TAGS: &str = "你在豆瓣上还没有标签。可以申请新建：先 dou tag collect 收集线索，再 dou tag propose 导出标签表供勾选";
-
-/// 豆瓣图书记录管理。默认输出 JSON；修改类命令默认只预览，加 --apply 才写入。
-#[derive(Parser)]
-#[command(name = "dou", version)]
-struct Cli {
-    /// 输出便于阅读的表格
-    #[arg(long, global = true)]
-    table: bool,
-    #[command(subcommand)]
-    command: Command,
-}
-
-#[derive(Subcommand)]
-enum Command {
-    /// 用豆瓣 App 扫码登录
-    Login {
-        /// 改为从标准输入读取 Cookie，或浏览器“复制为 cURL”的内容
-        #[arg(long)]
-        cookie: bool,
-        /// 等待扫码的秒数
-        #[arg(long, default_value_t = 180)]
-        timeout: u64,
-    },
-    /// 删除本机的登录信息
-    Logout,
-    /// 联网检查登录是否有效
-    Whoami,
-    /// 把全部图书记录同步到本地
-    Sync,
-    /// 查询本地记录
-    List {
-        #[command(flatten)]
-        filter: FilterArgs,
-        /// 排序：标记日期（新的在前）、评分（高的在前）、书名或出版时间（新的在前）
-        #[arg(long, value_parser = ["marked", "rating", "title", "pubdate"], default_value = "marked")]
-        sort: String,
-        /// 最多返回多少条
-        #[arg(long, default_value_t = 50)]
-        limit: usize,
-        /// 返回全部
-        #[arg(long, conflicts_with = "limit")]
-        all: bool,
-    },
-    /// 统计本地记录：各年读过多少、评分分布、常读的作者等
-    Stats {
-        #[command(flatten)]
-        filter: FilterArgs,
-        /// 按什么统计，可重复；省略时显示概览
-        #[arg(long, value_parser = Dimension::NAMES)]
-        by: Vec<String>,
-        /// 每项最多列出多少个，0 为全部
-        #[arg(long, default_value_t = 10)]
-        limit: usize,
-    },
-    /// 列出标签库、使用次数和批准过的标签
-    Tags,
-    /// 给书归类：收集线索、批准标签、生成带标签的清单
-    #[command(subcommand)]
-    Tag(TagCommand),
-    /// 备份本地记录到 .json 或 .csv 文件
-    Export {
-        #[arg(short, long)]
-        output: PathBuf,
-        /// 覆盖已有文件
-        #[arg(long)]
-        force: bool,
-    },
-    /// 导出和执行修改清单
-    #[command(subcommand)]
-    Plan(PlanCommand),
-    /// 修改一本书的记录，没有指定的字段保持不变
-    Set {
-        id: String,
-        #[command(flatten)]
-        edit: EditArgs,
-        #[command(flatten)]
-        write: WriteArgs,
-        #[command(flatten)]
-        effects: EffectArgs,
-    },
-    /// 删除一本书的记录
-    Delete {
-        id: String,
-        #[command(flatten)]
-        write: WriteArgs,
-    },
-    /// 撤销一个批次
-    Undo {
-        batch: String,
-        #[command(flatten)]
-        write: WriteArgs,
-    },
-    /// 查看写入历史
-    History {
-        #[arg(long)]
-        batch: Option<String>,
-        #[arg(long)]
-        id: Option<String>,
-        #[arg(long, default_value_t = 50)]
-        limit: usize,
-    },
-    /// 查看或修改配置
-    #[command(subcommand)]
-    Config(ConfigCommand),
-    /// 把 dou 更新到 GitHub 上的最新正式版
-    Update {
-        /// 只检查有没有新版本
-        #[arg(long)]
-        check: bool,
-        #[arg(long, hide = true)]
-        background: bool,
-    },
-    /// 诊断：查看豆瓣对一本书返回的原始记录和标记表单字段，不会修改
-    Inspect { id: String },
-}
-
-#[derive(Subcommand)]
-enum TagCommand {
-    /// 读取每本书的简介、丛书和常用标签，存在本机；中断后重新运行会继续
-    Collect,
-    /// 统计其他用户给这些书打的常用标签
-    Common {
-        /// 只列出至少用在这么多本书上的标签
-        #[arg(long, default_value_t = 5)]
-        min_books: usize,
-    },
-    /// 导出标签表，由用户勾选批准
-    Propose {
-        /// 整理好的候选（CSV：name、group、aliases、note）；省略时直接用常用标签
-        #[arg(long)]
-        from: Option<PathBuf>,
-        /// 新标签至少要适用这么多本书
-        #[arg(long, default_value_t = 5)]
-        min_books: usize,
-        /// 保存位置；省略时存到 plan_dir 目录
-        #[arg(short, long)]
-        output: Option<PathBuf>,
-        /// 覆盖已有文件
-        #[arg(long)]
-        force: bool,
-    },
-    /// 读回用户勾选的标签表
-    Approve { file: PathBuf },
-    /// 列出每本书的线索和按规则得到的标签
-    Books {
-        #[command(flatten)]
-        filter: FilterArgs,
-        #[arg(long, default_value_t = 0)]
-        offset: usize,
-        #[arg(long, default_value_t = 50)]
-        limit: usize,
-    },
-    /// 生成填好标签的修改清单，不会写入豆瓣
-    Assign {
-        #[command(flatten)]
-        filter: FilterArgs,
-        /// 选定的标签（CSV：id、tags、unsure）；省略时用规则得到的标签
-        #[arg(long)]
-        from: Option<PathBuf>,
-        /// 保存位置；省略时存到 plan_dir 目录
-        #[arg(short, long)]
-        output: Option<PathBuf>,
-        /// 覆盖已有文件
-        #[arg(long)]
-        force: bool,
-    },
-}
-
-#[derive(Subcommand)]
-enum PlanCommand {
-    /// 从本地记录导出修改清单（.xlsx 或 .csv）
-    Export {
-        #[command(flatten)]
-        filter: FilterArgs,
-        /// 保存位置；省略时存到 plan_dir 目录，按时间命名
-        #[arg(short, long)]
-        output: Option<PathBuf>,
-        /// 覆盖已有文件
-        #[arg(long)]
-        force: bool,
-    },
-    /// 预览或执行修改清单
-    Run {
-        /// 清单路径；只写文件名时，也会到 plan_dir 目录里找
-        file: PathBuf,
-        #[command(flatten)]
-        write: WriteArgs,
-        #[command(flatten)]
-        effects: EffectArgs,
-    },
-}
-
-#[derive(Subcommand)]
-enum ConfigCommand {
-    /// 列出全部配置项
-    List,
-    Get {
-        name: String,
-    },
-    Set {
-        name: String,
-        value: String,
-    },
-}
-
-#[derive(Args)]
-struct FilterArgs {
-    /// wish、doing、done，或 想读、在读、读过
-    #[arg(long)]
-    status: Option<String>,
-    #[arg(long)]
-    tag: Option<String>,
-    /// 只要没有标签的
-    #[arg(long, conflicts_with = "tag")]
-    untagged: bool,
-    /// 在书名、作者、出版社和短评里查找
-    #[arg(long)]
-    query: Option<String>,
-    /// 标记日期早于某天，例如 2018-01-01
-    #[arg(long)]
-    marked_before: Option<String>,
-    /// 标记日期不早于某天
-    #[arg(long)]
-    marked_after: Option<String>,
-    /// 作者包含这段文字
-    #[arg(long)]
-    author: Option<String>,
-    /// 出版社包含这段文字
-    #[arg(long)]
-    press: Option<String>,
-    /// 评分正好是 1 到 5；- 表示没有评分
-    #[arg(long, allow_hyphen_values = true, conflicts_with = "min_rating")]
-    rating: Option<String>,
-    /// 评分不低于
-    #[arg(long, value_parser = clap::value_parser!(u8).range(1..=5))]
-    min_rating: Option<u8>,
-    /// 只要写过短评的
-    #[arg(long, conflicts_with = "uncommented")]
-    commented: bool,
-    /// 只要没写短评的
-    #[arg(long)]
-    uncommented: bool,
-}
-
-#[derive(Args)]
-struct EditArgs {
-    #[arg(long)]
-    status: Option<String>,
-    /// 1 到 5；- 表示清空
-    #[arg(long, allow_hyphen_values = true)]
-    rating: Option<String>,
-    /// 短评；空字符串表示清空
-    #[arg(long, allow_hyphen_values = true)]
-    comment: Option<String>,
-    /// 用空格或逗号分隔，替换全部原有标签；空字符串表示清空
-    #[arg(long)]
-    tags: Option<String>,
-    /// 仅自己可见
-    #[arg(long, conflicts_with = "public")]
-    private: bool,
-    #[arg(long)]
-    public: bool,
-    /// 读过日期，例如 2019-05；目前只存本地
-    #[arg(long)]
-    read_date: Option<String>,
-}
-
-#[derive(Args)]
-struct WriteArgs {
-    /// 实际写入豆瓣
-    #[arg(long, conflicts_with = "preview")]
-    apply: bool,
-    /// 只预览，即使配置为直接写入
-    #[arg(long)]
-    preview: bool,
-}
-
-#[derive(Args)]
-struct EffectArgs {
-    /// 本次发豆瓣广播
-    #[arg(long, conflicts_with = "no_broadcast")]
-    broadcast: bool,
-    /// 本次不发豆瓣广播
-    #[arg(long)]
-    no_broadcast: bool,
-    /// 本次怎样处理标记日期变化
-    #[arg(long, value_parser = ["ask", "accept", "comment"])]
-    on_date_change: Option<String>,
-    /// 本次改状态时，把旧短评带到新状态
-    #[arg(long)]
-    keep_comment: bool,
-    /// 用户已同意本次新建标签
-    #[arg(long)]
-    allow_new_tags: bool,
-}
-
-struct Output {
-    data: Value,
-    table: Option<Table>,
-    notices: Vec<String>,
-    /// 数据照常输出，但以此错误的退出码结束。
-    exit: u8,
-}
-
-impl From<Value> for Output {
-    fn from(data: Value) -> Self {
-        Output {
-            data,
-            table: None,
-            notices: Vec::new(),
-            exit: 0,
-        }
-    }
-}
+const NO_TAGS: &str = "你在豆瓣上还没有标签。可以申请新建：先 dou sync --details 收集线索，再 dou tag export 导出标签表供勾选";
 
 struct App {
     paths: Paths,
@@ -414,86 +108,55 @@ fn dispatch(app: &mut App, command: Command) -> Result<Output> {
             session.save(&app.paths.session)?;
             Ok(account(&session))
         }
-        Command::Sync => app.sync(),
+        Command::Search(args) => app.search(args),
+        Command::Show { target, raw } => app.show(&target, raw),
         Command::List {
             filter,
             sort,
+            offset,
             limit,
             all,
+            details,
         } => {
-            let mut records = app.select(&filter)?;
-            // 本地库读出来就是按标记日期排的。
-            match sort.as_str() {
-                "rating" => records.sort_by_key(|r| std::cmp::Reverse(r.state.rating)),
-                "title" => records.sort_by(|a, b| a.title.cmp(&b.title)),
-                "pubdate" => records.sort_by_key(|r| std::cmp::Reverse(pub_order(&r.pubdate))),
-                _ => {}
-            }
-            let total = records.len();
-            let shown = &records[..if all { total } else { total.min(limit) }];
-            let mut out: Output = json!({
-                "total": total,
-                "returned": shown.len(),
-                "last_sync": app.store()?.last_sync()?,
-                "records": shown,
-            })
-            .into();
-            out.table = Some(record_table(shown));
-            Ok(out)
+            let page = if all {
+                (0, usize::MAX)
+            } else {
+                (offset, limit)
+            };
+            app.list(&filter, &sort, page, details)
         }
-        Command::Stats { filter, by, limit } => {
+        Command::Stats {
+            filter,
+            by,
+            limit,
+            min_books,
+        } => {
             let by = by
                 .iter()
                 .map(|b| Dimension::parse(b))
                 .collect::<Result<Vec<_>>>()?;
-            app.stats(&filter, by, limit)
+            app.stats(&filter, by, limit, min_books)
         }
-        Command::Tags => app.tags(),
-        Command::Tag(command) => app.tag(command),
-        Command::Export { output, force } => {
-            let records = app.store()?.records(KIND)?;
-            let text = match output.extension().and_then(|e| e.to_str()) {
-                Some("json") => serde_json::to_string_pretty(&records)?,
-                Some("csv") => plan::write_backup_csv(&records)?,
-                _ => return invalid("输出文件要以 .json 或 .csv 结尾"),
-            };
-            write_file(&output, text.as_bytes(), force)?;
-            Ok(json!({"file": absolute(&output), "records": records.len()}).into())
-        }
-        Command::Plan(PlanCommand::Export {
-            filter,
-            output,
-            force,
-        }) => {
-            let records = app.select(&filter)?;
-            let scope = filter.status.as_deref().map(Status::parse).transpose()?;
-            let output = app.output_path(output, scope.map_or("all", Status::as_str))?;
-            let content = match output.extension().and_then(|e| e.to_str()) {
-                Some("xlsx") => {
-                    plan::write_plan_xlsx(&records, app.config.broadcast()?, &HashMap::new())?
-                }
-                Some("csv") => plan::write_plan(&records)?.into_bytes(),
-                _ => return invalid("清单文件要以 .xlsx 或 .csv 结尾"),
-            };
-            write_file(&output, &content, force)?;
-            Ok(json!({"file": absolute(&output), "records": records.len()}).into())
-        }
-        Command::Plan(PlanCommand::Run {
-            file,
-            write,
-            effects,
-        }) => app.run_plan(&file, &write, &effects),
         Command::Set {
-            id,
+            targets,
             edit,
             write,
             effects,
-        } => app.set(&id, edit, &write, &effects),
-        Command::Delete { id, write } => {
-            plan::check_id(&id)?;
-            let change = exact_change(&id, "", None, None);
-            app.write_live("write_delete", vec![change], &write, EXACT)
+        } => app.set(&targets, edit, &write, &effects),
+        Command::Delete { targets, write } => {
+            let ids = app.resolve(&targets)?;
+            let changes = ids
+                .iter()
+                .map(|id| exact_change(id, "", None, None))
+                .collect();
+            app.write("write_delete", changes, &write, EXACT, true)
         }
+        Command::Export { filter, output } => app.export(&filter, output),
+        Command::Import {
+            file,
+            write,
+            effects,
+        } => app.import(&file, &write, &effects),
         Command::Undo { batch, write } => app.undo(&batch, &write),
         Command::History { batch, id, limit } => {
             let mut writes = app.store()?.writes(batch.as_deref(), id.as_deref())?;
@@ -508,19 +171,16 @@ fn dispatch(app: &mut App, command: Command) -> Result<Output> {
             out.table = Some(table);
             Ok(out)
         }
+        Command::Tag(command) => app.tag(command),
+        Command::Sync { details } => {
+            let mut out = app.sync()?;
+            if details {
+                out.data["details"] = app.collect_details()?;
+            }
+            Ok(out)
+        }
         Command::Config(command) => app.configure(command),
         Command::Update { check, background } => app.update(check, background),
-        Command::Inspect { id } => {
-            plan::check_id(&id)?;
-            let douban = app.douban()?;
-            let interest = douban.raw_interest(KIND, &id)?;
-            // 表单只是参考，读不到也不影响查看记录。
-            let form = match douban.mark_form(&id) {
-                Ok(html) => json!({"fields": form_fields(&html), "html": html}),
-                Err(e) => json!({"error": e.to_string()}),
-            };
-            Ok(json!({"interest": interest, "form": form}).into())
-        }
     }
 }
 
@@ -662,10 +322,189 @@ impl App {
         Ok(records)
     }
 
-    fn stats(&self, filter: &FilterArgs, by: Vec<Dimension>, limit: usize) -> Result<Output> {
+    /// 把命令行里的 ID、ISBN 和链接统一成作品 ID。
+    fn resolve(&self, targets: &[String]) -> Result<Vec<String>> {
+        let mut ids: Vec<String> = Vec::new();
+        for target in targets {
+            let id = match Reference::parse(target)? {
+                Reference::Id(id) => id,
+                Reference::Isbn(isbn) => match &self.douban()?.search(&isbn, 0)?.0[..] {
+                    [work] => work.id.clone(),
+                    [] => return invalid(format!("豆瓣上没有 ISBN 为 {target} 的书")),
+                    // 例如一套书的全本和各分册。
+                    works => {
+                        let one =
+                            |w: &Work| format!("《{}》（{}，ID {}）", w.title, w.edition(), w.id);
+                        let list: Vec<_> = works.iter().map(one).collect();
+                        return invalid(format!(
+                            "ISBN {target} 对应 {} 本书，请改用其中一本的 ID：{}",
+                            works.len(),
+                            list.join("、")
+                        ));
+                    }
+                },
+            };
+            if !ids.contains(&id) {
+                ids.push(id);
+            }
+        }
+        Ok(ids)
+    }
+
+    fn show(&self, target: &str, raw: bool) -> Result<Output> {
+        let id = &self.resolve(&[target.to_string()])?[0];
+        let douban = self.douban()?;
+        let work = douban.work(KIND, id)?;
+        let mut record = douban.my_record(KIND, id)?.1;
+        let store = self.store()?;
+        if let Some(record) = &mut record {
+            record.read_date = store.record(KIND, id)?.and_then(|r| r.read_date);
+        }
+        let editions: Vec<Record> = store
+            .records(KIND)?
+            .into_iter()
+            .filter(|r| r.id != *id && r.work().is_edition_of(&work))
+            .collect();
+        let mut table = new_table(&["项目", "内容"]);
+        let state = record.as_ref().map(|r| &r.state);
+        let rating = work
+            .douban_rating
+            .map(|r| format!("{r}（{} 人）", work.rating_count));
+        for (name, value) in [
+            ("ID", id.clone()),
+            ("书名", work.title.clone()),
+            ("版本", work.edition()),
+            ("丛书", work.series.clone()),
+            ("豆瓣评分", rating.unwrap_or_default()),
+            (
+                "我的记录",
+                state.map_or("没有标记过".into(), describe_state),
+            ),
+            ("标记过的其他版本", list_records(&editions)),
+            ("简介", work.intro.clone()),
+        ] {
+            if !value.is_empty() {
+                table.add_row([name, &value]);
+            }
+        }
+        let mut out: Output = json!({
+            "work": work, "url": work_url(id), "record": record, "other_editions": editions,
+        })
+        .into();
+        out.table = Some(table);
+        if raw {
+            // 表单只是参考，读不到也不影响查看记录。
+            let form = match douban.mark_form(id) {
+                Ok(html) => json!({"fields": form_fields(&html), "html": html}),
+                Err(e) => json!({"error": e.to_string()}),
+            };
+            out.data["raw"] = json!({"interest": douban.raw_interest(KIND, id)?, "form": form});
+        }
+        Ok(out)
+    }
+
+    fn list(
+        &self,
+        filter: &FilterArgs,
+        sort: &str,
+        (offset, limit): (usize, usize),
+        with_details: bool,
+    ) -> Result<Output> {
+        let mut records = self.select(filter)?;
+        // 本地库读出来就是按标记日期排的。
+        match sort {
+            "rating" => records.sort_by_key(|r| std::cmp::Reverse(r.state.rating)),
+            "title" => records.sort_by(|a, b| a.title.cmp(&b.title)),
+            "pubdate" => records.sort_by_key(|r| std::cmp::Reverse(pub_order(&r.pubdate))),
+            _ => {}
+        }
+        let total = records.len();
+        let shown: Vec<Record> = records.into_iter().skip(offset).take(limit).collect();
+        let store = self.store()?;
+        let mut rows = json!(shown);
+        if with_details {
+            let (tags, details) = (store.tags()?, store.details(KIND)?);
+            for (row, record) in rows.as_array_mut().into_iter().flatten().zip(&shown) {
+                let known = details.get(&record.id);
+                let suggested =
+                    tagging::suggest(&tags, record, &known.cloned().unwrap_or_default());
+                row["details"] = json!(known);
+                row["suggested_tags"] = json!(suggested);
+            }
+        }
+        let mut out: Output = json!({
+            "total": total,
+            "returned": shown.len(),
+            "last_sync": store.last_sync()?,
+            "records": rows,
+        })
+        .into();
+        out.table = Some(record_table(&shown));
+        Ok(out)
+    }
+
+    fn export(&self, filter: &FilterArgs, output: OutputArgs) -> Result<Output> {
+        let records = self.select(filter)?;
+        let is_backup =
+            (output.output.as_ref()).is_some_and(|f| f.extension() == Some("json".as_ref()));
+        let file = if is_backup {
+            let text = serde_json::to_string_pretty(&records)?;
+            self.save(output, "", |_| Ok(text.into_bytes()))?
+        } else {
+            let status = filter.status.as_deref().map(Status::parse).transpose()?;
+            let rows: Vec<Cells> = records.iter().map(plan::record_cells).collect();
+            self.save_plan(output, status.map_or("all", Status::as_str), &rows)?
+        };
+        Ok(json!({"file": file, "records": records.len()}).into())
+    }
+
+    /// 存成修改清单，格式由扩展名决定。
+    fn save_plan(&self, output: OutputArgs, name: &str, rows: &[Cells]) -> Result<PathBuf> {
+        let broadcast = self.config.broadcast()?;
+        self.save(output, name, |extension| match extension {
+            "xlsx" => plan::write_xlsx(rows, broadcast),
+            "csv" => plan::write_csv(rows),
+            _ => invalid("修改清单要以 .xlsx 或 .csv 结尾；备份用 .json"),
+        })
+    }
+
+    /// 没有指定保存位置时，在清单目录里按用途和时间命名。`content` 按扩展名生成内容。
+    fn save(
+        &self,
+        output: OutputArgs,
+        name: &str,
+        content: impl FnOnce(&str) -> Result<Vec<u8>>,
+    ) -> Result<PathBuf> {
+        let path = match output.output {
+            Some(path) => path,
+            None => {
+                let dir = self.plan_dir()?;
+                std::fs::create_dir_all(&dir)?;
+                let time = chrono::Local::now().format("%Y%m%d-%H%M%S");
+                dir.join(format!("{name}-{time}.xlsx"))
+            }
+        };
+        let extension = path
+            .extension()
+            .and_then(|e| e.to_str())
+            .unwrap_or_default();
+        write_file(&path, &content(extension)?, output.force)?;
+        Ok(absolute(&path))
+    }
+
+    fn stats(
+        &self,
+        filter: &FilterArgs,
+        by: Vec<Dimension>,
+        limit: usize,
+        min_books: usize,
+    ) -> Result<Output> {
         let records = self.select(filter)?;
         let store = self.store()?;
-        let tags = store.tags()?;
+        let (tags, details) = (store.tags()?, store.details(KIND)?);
+        if by.contains(&Dimension::CommonTag) && details.is_empty() {
+            return invalid("还没有收集过常用标签，请先运行 dou sync --details");
+        }
         let by = if by.is_empty() {
             Dimension::OVERVIEW.to_vec()
         } else {
@@ -683,7 +522,8 @@ impl App {
         let mut table = new_table(&["统计", "名称", "本数"]);
         let mut groups = serde_json::Map::new();
         for dimension in &by {
-            let mut counts = stats::count(&records, *dimension, &tags);
+            let mut counts = stats::count(&records, *dimension, &tags, &details);
+            counts.retain(|c| c.books >= min_books);
             let distinct = counts.len();
             if limit > 0 {
                 counts.truncate(limit);
@@ -731,7 +571,7 @@ impl App {
         Ok(out)
     }
 
-    fn tags(&self) -> Result<Output> {
+    fn list_tags(&self) -> Result<Output> {
         let mut counts: BTreeMap<String, usize> = BTreeMap::new();
         let mut untagged = 0;
         for record in self.store()?.records(KIND)? {
@@ -767,17 +607,6 @@ impl App {
         })
     }
 
-    /// 没有指定保存位置时，在清单目录里按用途和时间命名。
-    fn output_path(&self, output: Option<PathBuf>, name: &str) -> Result<PathBuf> {
-        if let Some(path) = output {
-            return Ok(path);
-        }
-        let dir = self.plan_dir()?;
-        std::fs::create_dir_all(&dir)?;
-        let time = chrono::Local::now().format("%Y%m%d-%H%M%S");
-        Ok(dir.join(format!("{name}-{time}.xlsx")))
-    }
-
     /// 只写文件名时，也到清单目录里找。
     fn find_file(&self, file: &Path) -> Result<PathBuf> {
         let in_plan_dir = self.plan_dir()?.join(file);
@@ -788,21 +617,20 @@ impl App {
         })
     }
 
-    fn run_plan(&self, file: &Path, write: &WriteArgs, effects: &EffectArgs) -> Result<Output> {
+    fn import(&self, file: &Path, write: &WriteArgs, effects: &EffectArgs) -> Result<Output> {
         let file = &self.find_file(file)?;
         let Plan {
             mut changes,
             by_color,
         } = plan::read_plan_file(file)?;
         let store = self.store()?;
+        if store.last_sync()?.is_none() {
+            return invalid("本地还没有记录，请先运行 dou sync");
+        }
         for change in &mut changes {
-            let Some(local) = store.record(KIND, &change.id)? else {
-                return invalid(format!(
-                    "本地没有作品 {} 的记录，请先运行 dou sync",
-                    change.id
-                ));
-            };
-            change.expect_rev.get_or_insert_with(|| local.state.rev());
+            let local = store.record(KIND, &change.id)?;
+            let rev = || rev_of(local.as_ref().map(|r| &r.state));
+            change.expect_rev.get_or_insert_with(rev);
         }
         let effects = self.effects(effects)?;
         let mut out = self.write("write_batch", changes, write, effects, false)?;
@@ -816,12 +644,11 @@ impl App {
 
     fn set(
         &self,
-        id: &str,
+        targets: &[String],
         edit: EditArgs,
         write: &WriteArgs,
         effects: &EffectArgs,
     ) -> Result<Output> {
-        plan::check_id(id)?;
         let patch = Patch {
             status: edit.status.as_deref().map(Status::parse).transpose()?,
             rating: edit.rating.as_deref().map(plan::parse_rating).transpose()?,
@@ -833,33 +660,34 @@ impl App {
         if patch.is_empty() && read_date.is_none() {
             return invalid("没有指定要修改的内容");
         }
-        let change = Change {
-            kind: KIND,
-            id: id.into(),
-            title: String::new(),
-            expect_rev: None,
-            target: Target::Patch(patch),
-            read_date,
-            broadcast: None,
-        };
         let effects = self.effects(effects)?;
-        self.write_live("write_single", vec![change], write, effects)
+        let changes: Vec<Change> = self
+            .resolve(targets)?
+            .into_iter()
+            .map(|id| Change {
+                kind: KIND,
+                id,
+                title: String::new(),
+                expect_rev: None,
+                target: Target::Patch(patch.clone()),
+                read_date: read_date.clone(),
+                broadcast: None,
+            })
+            .collect();
+        let key = match changes.len() {
+            1 => "write_single",
+            _ => "write_batch",
+        };
+        self.write(key, changes, write, effects, true)
     }
 
     fn tag(&self, command: TagCommand) -> Result<Output> {
         match command {
-            TagCommand::Collect => self.collect(),
-            TagCommand::Common { min_books } => {
-                let store = self.store()?;
-                let mut tags = tagtable::common_tags(&store.records(KIND)?, &store.details(KIND)?);
-                tags.retain(|t| t.books >= min_books);
-                Ok(json!({"tags": tags}).into())
-            }
-            TagCommand::Propose {
+            TagCommand::List => self.list_tags(),
+            TagCommand::Export {
                 from,
                 min_books,
                 output,
-                force,
             } => {
                 let store = self.store()?;
                 let (records, details) = (store.records(KIND)?, store.details(KIND)?);
@@ -874,56 +702,29 @@ impl App {
                 let (rows, too_few) =
                     tagtable::candidates(&store.tags()?, proposed, &records, &details, min_books)?;
                 if rows.is_empty() {
-                    return invalid("没有候选标签。请先运行 dou tag collect 收集线索");
+                    return invalid("没有候选标签。请先运行 dou sync --details 收集线索");
                 }
-                let output = self.output_path(output, "tags")?;
-                write_file(&output, &tagtable::write_xlsx(&rows)?, force)?;
+                let file = self.save(output, "tags", |_| tagtable::write_xlsx(&rows))?;
                 Ok(json!({
-                    "file": absolute(&output), "tags": rows, "too_few_books": too_few,
+                    "file": file, "tags": rows, "too_few_books": too_few,
                 })
                 .into())
             }
-            TagCommand::Approve { file } => {
+            TagCommand::Import { file } => {
                 let mut store = self.store()?;
                 let tags = tagtable::read_approved(&self.find_file(&file)?, &store.tags()?)?;
                 store.save_tags(&tags)?;
                 Ok(json!({"approved": tags}).into())
             }
-            TagCommand::Books {
-                filter,
-                offset,
-                limit,
-            } => {
-                let records = self.select(&filter)?;
-                let store = self.store()?;
-                let (tags, details) = (store.tags()?, store.details(KIND)?);
-                let books: Vec<_> = records
-                    .iter()
-                    .skip(offset)
-                    .take(limit)
-                    .map(|r| {
-                        let known = details.get(&r.id);
-                        let details = known.cloned().unwrap_or_default();
-                        json!({
-                            "id": r.id, "title": r.title, "authors": r.authors, "press": r.press,
-                            "pubdate": r.pubdate, "tags": r.state.tags,
-                            "suggested": tagging::suggest(&tags, r, &details),
-                            "collected": known.is_some(), "details": details,
-                        })
-                    })
-                    .collect();
-                Ok(json!({"total": records.len(), "books": books}).into())
-            }
             TagCommand::Assign {
                 filter,
                 from,
                 output,
-                force,
-            } => self.assign(&filter, from.as_deref(), output, force),
+            } => self.assign(&filter, from.as_deref(), output),
         }
     }
 
-    fn collect(&self) -> Result<Output> {
+    fn collect_details(&self) -> Result<Value> {
         let store = self.store()?;
         let known = store.details(KIND)?;
         let mut records = store.records(KIND)?;
@@ -953,23 +754,21 @@ impl App {
         }
         Ok(json!({
             "books": total, "collected": collected, "already_had": known.len(), "failed": failed,
-        })
-        .into())
+        }))
     }
 
     fn assign(
         &self,
         filter: &FilterArgs,
         from: Option<&Path>,
-        output: Option<PathBuf>,
-        force: bool,
+        output: OutputArgs,
     ) -> Result<Output> {
         let mut records = self.select(filter)?;
         let store = self.store()?;
         let (tags, details) = (store.tags()?, store.details(KIND)?);
         if tags.is_empty() {
             return invalid(
-                "还没有批准过标签。请先用 dou tag propose 导出标签表，勾选后运行 dou tag approve",
+                "还没有批准过标签。请先用 dou tag export 导出标签表，勾选后运行 dou tag import",
             );
         }
         let picks = from.map(tagtable::read_picks).transpose()?;
@@ -981,7 +780,7 @@ impl App {
             records.retain(|r| picks.contains_key(&r.id));
         }
 
-        let mut prefill = HashMap::new();
+        let mut rows: Vec<Cells> = Vec::new();
         let mut usage: BTreeMap<String, usize> = BTreeMap::new();
         let (mut unsure, mut untagged) = (0, 0);
         for record in &records {
@@ -1016,19 +815,17 @@ impl App {
             }
             // 没有变化的不填，执行时会跳过。
             let changed = merged != record.state.tags;
-            prefill.insert(
-                record.id.clone(),
-                Prefill {
-                    tags: if changed { merged } else { Vec::new() },
-                    note,
-                },
-            );
+            let mut cells = plan::record_cells(record);
+            cells.insert("note", note);
+            cells.insert("translators", details.translators.join(" / "));
+            if changed {
+                cells.insert("new_tags", merged.join(" "));
+            }
+            rows.push(cells);
         }
-        let output = self.output_path(output, "tagged")?;
-        let content = plan::write_plan_xlsx(&records, self.config.broadcast()?, &prefill)?;
-        write_file(&output, &content, force)?;
+        let file = self.save_plan(output, "tagged", &rows)?;
         Ok(json!({
-            "file": absolute(&output), "books": records.len(),
+            "file": file, "books": records.len(),
             "to_check": unsure, "untagged": untagged, "usage": usage,
         })
         .into())
@@ -1064,12 +861,8 @@ impl App {
             .into_iter()
             .filter(|w| w.outcome != "failed")
             .map(|w| {
-                exact_change(
-                    &w.id,
-                    &w.title,
-                    w.before,
-                    w.after.as_ref().map(EditState::rev),
-                )
+                let written = rev_of(w.after.as_ref());
+                exact_change(&w.id, &w.title, w.before, Some(written))
             })
             .collect();
         if changes.is_empty() {
@@ -1102,17 +895,7 @@ impl App {
         })
     }
 
-    /// 预览时读取豆瓣上的现状，用于不依赖本地库的单本命令。
-    fn write_live(
-        &self,
-        key: &str,
-        changes: Vec<Change>,
-        args: &WriteArgs,
-        effects: Effects,
-    ) -> Result<Output> {
-        self.write(key, changes, args, effects, true)
-    }
-
+    /// `live_preview` 为真时，预览也读取豆瓣上的现状，不依赖本地库。
     fn write(
         &self,
         key: &str,
@@ -1147,12 +930,19 @@ impl App {
             effects,
         };
         let preview = engine.preview(&changes, |change| {
-            if live_preview {
-                Ok(douban.my_record(change.kind, &change.id)?.1)
-            } else {
-                Ok(local.get(&change.id).cloned())
+            if let Some(record) = local.get(&change.id).filter(|_| !live_preview) {
+                return Ok((record.work(), Some(record.clone())));
             }
+            douban
+                .my_record(change.kind, &change.id)
+                .map_err(|e| match e {
+                    Error::Api { status: 404, .. } => {
+                        Error::Invalid(format!("豆瓣上没有 ID 为 {} 的书", change.id))
+                    }
+                    e => e,
+                })
         })?;
+        notices.extend(other_editions(&preview, &local));
         let new_tags = new_tags(&preview, &changes, &local, &known_tags);
         let new_tags = if effects.allow_new_tags || new_tags.is_empty() {
             Ok(())
@@ -1272,6 +1062,28 @@ fn new_tags(
         .collect()
 }
 
+/// 要新增的书已经标记过别的版本时，提醒用户，但不阻止。
+fn other_editions(preview: &Report, local: &BTreeMap<String, Record>) -> Vec<String> {
+    let added = preview.rows.iter().filter(|r| r.after.is_some());
+    added
+        .filter_map(|row| {
+            let work = row.work.as_ref()?;
+            let marked: Vec<Record> = local
+                .values()
+                .filter(|r| r.id != row.id && r.work().is_edition_of(work))
+                .cloned()
+                .collect();
+            (!marked.is_empty()).then(|| {
+                format!(
+                    "《{}》你已经标记过另一个版本：{}。仍然可以添加",
+                    row.title,
+                    list_records(&marked)
+                )
+            })
+        })
+        .collect()
+}
+
 fn exact_change(
     id: &str,
     title: &str,
@@ -1301,141 +1113,11 @@ fn first_time_notice(key: &str) -> String {
     )
 }
 
-fn report_output(report: Report, mut notices: Vec<String>) -> Output {
-    let broadcasts = report.rows.iter().filter(|r| r.broadcast).count();
-    if !report.applied && broadcasts > 0 {
-        notices.push(format!("其中 {broadcasts} 本会发广播，关注你的人能看到"));
+fn check_overwrite(path: &Path, force: bool) -> Result<()> {
+    if path.exists() && !force {
+        return invalid(format!("{} 已存在；确定要覆盖时加 --force", path.display()));
     }
-    let mut table = new_table(&["ID", "书名", "结果", "改动", "说明"]);
-    for row in &report.rows {
-        table.add_row([
-            row.id.as_str(),
-            &row.title,
-            outcome_label(row.outcome),
-            &if row.outcome == Outcome::Unchanged {
-                String::new()
-            } else {
-                let change = describe(row.before.as_ref(), row.after.as_ref());
-                if row.broadcast {
-                    format!("{change}\n发广播")
-                } else {
-                    change
-                }
-            },
-            row.error.as_deref().unwrap_or_default(),
-        ]);
-    }
-    let all = [
-        Outcome::Planned,
-        Outcome::Applied,
-        Outcome::Unchanged,
-        Outcome::Conflict,
-        Outcome::Failed,
-        Outcome::Unverified,
-        Outcome::Pending,
-    ];
-    let summary: serde_json::Map<String, Value> = all
-        .iter()
-        .filter(|o| report.count(**o) > 0)
-        .map(|o| {
-            (
-                json!(o).as_str().unwrap_or_default().to_string(),
-                json!(report.count(*o)),
-            )
-        })
-        .collect();
-    let exit = match &report.stop_error {
-        Some(e @ (Error::Auth(_) | Error::Blocked(_))) => e.exit_code(),
-        _ if report.is_complete() => 0,
-        _ => 5,
-    };
-    let mut data = json!(report);
-    data["summary"] = Value::Object(summary);
-    Output {
-        data,
-        table: Some(table),
-        notices,
-        exit,
-    }
-}
-
-fn outcome_label(outcome: Outcome) -> &'static str {
-    match outcome {
-        Outcome::Planned => "将修改",
-        Outcome::Applied => "已写入",
-        Outcome::Unchanged => "无需修改",
-        Outcome::Conflict => "有冲突",
-        Outcome::Failed => "失败",
-        Outcome::Unverified => "未确认",
-        Outcome::Pending => "未处理",
-    }
-}
-
-fn describe(before: Option<&EditState>, after: Option<&EditState>) -> String {
-    let (before, after) = match (before, after) {
-        (Some(b), Some(a)) => (b, a),
-        (None, Some(a)) => return format!("新增：{}", a.status.label()),
-        (Some(_), None) => return "删除".into(),
-        (None, None) => return String::new(),
-    };
-    let rating = |s: &EditState| s.rating.map_or("无".into(), |r| format!("{r} 星"));
-    let visible = |s: &EditState| {
-        if s.private {
-            "仅自己可见"
-        } else {
-            "公开"
-        }
-        .to_string()
-    };
-    [
-        (
-            "状态",
-            before.status.label().to_string(),
-            after.status.label().to_string(),
-        ),
-        ("评分", rating(before), rating(after)),
-        ("短评", before.comment.clone(), after.comment.clone()),
-        ("标签", before.tags.join(" "), after.tags.join(" ")),
-        ("可见性", visible(before), visible(after)),
-    ]
-    .iter()
-    .filter(|(_, b, a)| b != a)
-    .map(|(name, b, a)| format!("{name}：{b} → {a}"))
-    .collect::<Vec<_>>()
-    .join("\n")
-}
-
-fn record_table(records: &[Record]) -> Table {
-    let mut table = new_table(&["ID", "书名", "作者", "状态", "评分", "标签", "标记日期"]);
-    for r in records {
-        table.add_row([
-            r.id.clone(),
-            r.title.clone(),
-            r.authors.join(" / "),
-            r.state.status.label().into(),
-            r.state.rating.map(|v| v.to_string()).unwrap_or_default(),
-            r.state.tags.join(" "),
-            r.marked_at
-                .as_deref()
-                .and_then(|t| t.get(..10))
-                .unwrap_or_default()
-                .into(),
-        ]);
-    }
-    table
-}
-
-fn new_table(header: &[&str]) -> Table {
-    let mut table = Table::new();
-    table
-        .load_style(comfy_table::presets::UTF8_HORIZONTAL_ONLY)
-        .set_content_arrangement(comfy_table::ContentArrangement::Dynamic)
-        .set_header(header);
-    table
-}
-
-fn account(session: &Session) -> Output {
-    json!({"user_id": session.user_id, "name": session.name}).into()
+    Ok(())
 }
 
 /// 默认不覆盖：清单里可能有用户还没执行的填写内容。
@@ -1448,12 +1130,8 @@ fn write_file(path: &Path, content: &[u8], force: bool) -> Result<()> {
     } else {
         options.create_new(true);
     }
-    let mut file = options.open(path).map_err(|e| match e.kind() {
-        std::io::ErrorKind::AlreadyExists => {
-            Error::Invalid(format!("{} 已存在；确定要覆盖时加 --force", path.display()))
-        }
-        _ => e.into(),
-    })?;
+    check_overwrite(path, force)?;
+    let mut file = options.open(path)?;
     file.write_all(content)?;
     Ok(())
 }

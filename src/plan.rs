@@ -1,24 +1,11 @@
 use crate::apply::{Change, Target};
 use crate::error::{Error, Result, invalid};
-use crate::model::{Patch, Record, Status, WorkKind, parse_read_date, parse_tags};
+use crate::model::{NO_RECORD, Patch, Record, Status, Work, WorkKind, parse_read_date, parse_tags};
 use crate::table::{CHECKED, Fill, Table, UNCHECKED, choices, parse_checkbox, xlsx_error};
 use rust_xlsxwriter::{ConditionalFormatFormula, Format, FormatAlign, Workbook, XlsxError};
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
 
-const CURRENT: [&str; 11] = [
-    "id",
-    "title",
-    "authors",
-    "press",
-    "pubdate",
-    "marked_at",
-    "status",
-    "rating",
-    "comment",
-    "tags",
-    "rev",
-];
 const EDITABLE: [&str; 6] = [
     "new_status",
     "new_rating",
@@ -27,10 +14,12 @@ const EDITABLE: [&str; 6] = [
     "read_date",
     "broadcast",
 ];
-/// Excel 清单的列：内部名称、表头、宽度。可改列紧跟在书的基本信息后面，方便填写。
-const SHEET: [(&str, &str, f64); 17] = [
+/// 清单的列：内部名称、Excel 表头、宽度。可改列紧跟在书的基本信息后面，方便填写。
+const COLUMNS: [(&str, &str, f64); 22] = [
+    ("query", "查找的内容", 24.0),
     ("title", "书名", 38.0),
     ("authors", "作者", 20.0),
+    ("translators", "译者", 14.0),
     ("press", "出版社", 18.0),
     ("marked_at", "标记日期", 12.0),
     ("new_status", "新状态", 10.0),
@@ -39,14 +28,20 @@ const SHEET: [(&str, &str, f64); 17] = [
     ("new_tags", "新标签", 18.0),
     ("read_date", "读过日期", 12.0),
     ("broadcast", "发广播", 8.0),
+    ("note", "说明", 44.0),
     ("status", "现状态", 8.0),
     ("rating", "现评分", 8.0),
     ("comment", "现短评", 28.0),
     ("tags", "现标签", 16.0),
+    ("current_read_date", "现读过日期", 12.0),
+    ("private", "仅自己可见", 11.0),
     ("pubdate", "出版时间", 12.0),
     ("id", "ID", 11.0),
     ("rev", "版本标记", 20.0),
 ];
+/// 只在用得上时出现的列。
+const OPTIONAL: [&str; 3] = ["query", "translators", "note"];
+
 /// 从文件读出的修改清单。
 pub struct Plan {
     pub changes: Vec<Change>,
@@ -54,86 +49,88 @@ pub struct Plan {
     pub by_color: usize,
 }
 
-/// 归类说明列，只在带归类结果的清单里出现。
-const NOTE: (&str, &str, f64) = ("note", "归类说明", 44.0);
-/// 归类说明以它开头的行会突出显示。
+/// 说明以它开头的行会突出显示。
 pub const UNSURE: &str = "待核对";
-
-/// 替用户预先填好的标签。
-pub struct Prefill {
-    pub tags: Vec<String>,
-    pub note: String,
-}
 
 /// 填在可改列里表示清空。
 const CLEAR: &str = "-";
 
-pub fn write_plan(records: &[Record]) -> Result<String> {
+/// 清单里的一行：列名和内容。
+pub type Cells = HashMap<&'static str, String>;
+
+/// 一条已有记录的现状。
+pub fn record_cells(r: &Record) -> Cells {
+    let mut cells = work_cells(&r.work());
+    let day = |t: &String| t.chars().take(10).collect();
+    let rating = r.state.rating.map(|v| v.to_string());
+    cells.extend([
+        (
+            "marked_at",
+            r.marked_at.as_ref().map(day).unwrap_or_default(),
+        ),
+        ("status", r.state.status.label().into()),
+        ("rating", rating.unwrap_or_default()),
+        ("comment", r.state.comment.clone()),
+        ("tags", r.state.tags.join(" ")),
+        ("private", if r.state.private { "是" } else { "" }.into()),
+        ("current_read_date", r.read_date.clone().unwrap_or_default()),
+        ("rev", r.state.rev()),
+    ]);
+    cells
+}
+
+/// 一个还没有记录的作品。
+pub fn work_cells(w: &Work) -> Cells {
+    let title = match w.subtitle.as_str() {
+        "" => w.title.clone(),
+        subtitle => format!("{} : {subtitle}", w.title),
+    };
+    HashMap::from([
+        ("id", w.id.clone()),
+        ("title", title),
+        ("authors", w.authors.join(" / ")),
+        ("translators", w.translators.join(" / ")),
+        ("press", w.press.join(" / ")),
+        ("pubdate", w.pubdate.clone()),
+        ("rev", NO_RECORD.into()),
+    ])
+}
+
+fn columns(rows: &[Cells]) -> Vec<(&'static str, &'static str, f64)> {
+    let used = |name: &str| {
+        rows.iter()
+            .any(|r| r.get(name).is_some_and(|v| !v.is_empty()))
+    };
+    let mut columns = COLUMNS.to_vec();
+    columns.retain(|(name, _, _)| !OPTIONAL.contains(name) || used(name));
+    columns
+}
+
+fn value<'a>(row: &'a Cells, column: &str) -> &'a str {
+    row.get(column).map_or("", String::as_str)
+}
+
+pub fn write_csv(rows: &[Cells]) -> Result<Vec<u8>> {
+    let columns = columns(rows);
     let mut csv = csv::Writer::from_writer(Vec::new());
-    csv.write_record(CURRENT.iter().chain(&EDITABLE))?;
-    for r in records {
-        let mut row = current_columns(r);
-        row.push(r.state.rev());
-        row.resize(CURRENT.len() + EDITABLE.len(), String::new());
-        csv.write_record(&row)?;
+    csv.write_record(columns.iter().map(|c| c.0))?;
+    for row in rows {
+        csv.write_record(columns.iter().map(|c| value(row, c.0)))?;
     }
-    finish(csv)
-}
-
-/// 备份用的 CSV：只有现状，没有可改列。
-pub fn write_backup_csv(records: &[Record]) -> Result<String> {
-    let mut csv = csv::Writer::from_writer(Vec::new());
-    csv.write_record(CURRENT[..10].iter().chain(&["private", "read_date"]))?;
-    for r in records {
-        let mut row = current_columns(r);
-        row.push(r.state.private.to_string());
-        row.push(r.read_date.clone().unwrap_or_default());
-        csv.write_record(&row)?;
-    }
-    finish(csv)
-}
-
-fn current_columns(r: &Record) -> Vec<String> {
-    vec![
-        r.id.clone(),
-        r.title.clone(),
-        r.authors.join(" / "),
-        r.press.join(" / "),
-        r.pubdate.clone(),
-        r.marked_at.clone().unwrap_or_default(),
-        r.state.status.label().into(),
-        r.state.rating.map(|v| v.to_string()).unwrap_or_default(),
-        r.state.comment.clone(),
-        r.state.tags.join(" "),
-    ]
-}
-
-fn finish(csv: csv::Writer<Vec<u8>>) -> Result<String> {
-    let bytes = csv.into_inner().map_err(|e| Error::Io(e.into_error()))?;
     // 开头的 BOM 让 Excel 按 UTF-8 打开。
-    Ok(format!("\u{feff}{}", String::from_utf8_lossy(&bytes)))
+    let mut bytes = "\u{feff}".as_bytes().to_vec();
+    bytes.extend(csv.into_inner().map_err(|e| Error::Io(e.into_error()))?);
+    Ok(bytes)
 }
 
 /// Excel 清单：状态和评分用下拉框，选好状态后整行变色。
-/// `broadcast` 决定“发广播”一开始是否勾选，`prefill` 是按作品 ID 预先填好的标签。
-pub fn write_plan_xlsx(
-    records: &[Record],
-    broadcast: bool,
-    prefill: &HashMap<String, Prefill>,
-) -> Result<Vec<u8>> {
-    build_sheet(records, broadcast, prefill).map_err(xlsx_error)
+/// `broadcast` 决定“发广播”一开始是否勾选。
+pub fn write_xlsx(rows: &[Cells], broadcast: bool) -> Result<Vec<u8>> {
+    build_sheet(rows, broadcast).map_err(xlsx_error)
 }
 
-fn build_sheet(
-    records: &[Record],
-    broadcast: bool,
-    prefill: &HashMap<String, Prefill>,
-) -> std::result::Result<Vec<u8>, XlsxError> {
-    let mut columns = SHEET.to_vec();
-    if !prefill.is_empty() {
-        let at = columns.iter().position(|c| c.0 == "status").unwrap_or(0);
-        columns.insert(at, NOTE);
-    }
+fn build_sheet(rows: &[Cells], broadcast: bool) -> std::result::Result<Vec<u8>, XlsxError> {
+    let columns = columns(rows);
     let mut book = Workbook::new();
     let sheet = book.add_worksheet().set_name("修改清单")?;
     // 文本格式防止表格软件把日期和 ID 改写成别的样子。
@@ -147,10 +144,10 @@ fn build_sheet(
         .set_font_size(14);
     let head = Format::new().set_bold().set_background_color("E8E4DA");
     let head_editable = Format::new().set_bold().set_background_color("F6D98B");
-    let column = |name: &str| columns.iter().position(|c| c.0 == name).unwrap_or(0) as u16;
+    let find = |name: &str| columns.iter().position(|c| c.0 == name).map(|i| i as u16);
+    let column = |name: &str| find(name).unwrap_or(0);
 
-    for (i, (name, label, width)) in columns.iter().enumerate() {
-        let i = i as u16;
+    for (i, (name, label, width)) in (0..).zip(&columns) {
         let editable = EDITABLE.contains(name);
         sheet.set_column_width(i, *width)?;
         sheet.set_column_format(i, &text)?;
@@ -161,31 +158,18 @@ fn build_sheet(
             if editable { &head_editable } else { &head },
         )?;
     }
-    for (row, record) in records.iter().enumerate() {
-        let row = row as u32 + 1;
-        let mut values = current_columns(record);
-        values.push(record.state.rev());
-        for (name, value) in CURRENT.iter().zip(values) {
-            let value = if *name == "marked_at" {
-                value.chars().take(10).collect()
+    let mark = if broadcast { CHECKED } else { UNCHECKED };
+    for (line, row) in (1..).zip(rows) {
+        for (i, (name, _, _)) in (0..).zip(&columns) {
+            if *name == "broadcast" {
+                sheet.write_string_with_format(line, i, mark, &checkbox)?;
             } else {
-                value
-            };
-            sheet.write_string_with_format(row, column(name), value, &wrap)?;
-        }
-        for name in EDITABLE {
-            sheet.write_blank(row, column(name), &wrap)?;
-        }
-        let mark = if broadcast { CHECKED } else { UNCHECKED };
-        sheet.write_string_with_format(row, column("broadcast"), mark, &checkbox)?;
-        if let Some(prefill) = prefill.get(&record.id) {
-            let tags = prefill.tags.join(" ");
-            sheet.write_string_with_format(row, column("new_tags"), tags, &wrap)?;
-            sheet.write_string_with_format(row, column("note"), &prefill.note, &wrap)?;
+                sheet.write_string_with_format(line, i, value(row, name), &wrap)?;
+            }
         }
     }
 
-    let last = (records.len() as u32).max(1);
+    let last = (rows.len() as u32).max(1);
     let status = column("new_status");
     let labels = Status::ALL.map(Status::label);
     sheet.add_data_validation(
@@ -206,13 +190,18 @@ fn build_sheet(
     let yes_no = choices(&[CHECKED, UNCHECKED], "请选 ☑ 或 ☐")?;
     sheet.add_data_validation(1, broadcast, last, broadcast, &yes_no)?;
 
-    if !prefill.is_empty() {
-        let (tags, note) = (column("new_tags"), column("note"));
+    if let Some(note) = find("note") {
         let letter = char::from(b'A' + note as u8);
         let rule = ConditionalFormatFormula::new()
             .set_rule(format!("=LEFT(${letter}2,3)=\"{UNSURE}\"").as_str())
             .set_format(Format::new().set_background_color("FBD9A5"));
-        for column in [tags, note] {
+        // 查找结果要填的是状态，归类结果要核对的是标签。
+        let to_fill = if find("query").is_some() {
+            status
+        } else {
+            column("new_tags")
+        };
+        for column in [to_fill, note] {
             sheet.add_conditional_format(1, column, last, column, &rule)?;
         }
     }
@@ -228,7 +217,7 @@ fn build_sheet(
             .set_format(Format::new().set_background_color(color));
         sheet.add_conditional_format(1, 0, last, columns.len() as u16 - 1, &rule)?;
     }
-    sheet.set_freeze_panes(1, 1)?;
+    sheet.set_freeze_panes(1, column("title") + 1)?;
     sheet.autofilter(0, 0, last, columns.len() as u16 - 1)?;
     sheet.set_column_hidden(column("rev"))?;
     book.save_to_buffer()
@@ -244,7 +233,7 @@ pub fn read_plan_file(file: &Path) -> Result<Plan> {
         .iter()
         .enumerate()
         .map(|(i, name)| {
-            let known = SHEET.iter().find(|(_, label, _)| label == name);
+            let known = COLUMNS.iter().find(|(_, label, _)| label == name);
             (known.map_or(name.as_str(), |c| c.0), i)
         })
         .collect();

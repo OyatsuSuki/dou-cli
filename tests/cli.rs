@@ -22,6 +22,12 @@ struct Site {
     login_polls: usize,
     /// 接下来几次请求的回应损坏，客户端读不到结果。
     drop_replies: Vec<Fault>,
+    /// 读取这个作品时被要求验证。
+    blocked_work: Option<&'static str>,
+    /// 还能搜索多少次；用完后提示太频繁。
+    searches_left: Option<usize>,
+    /// 等待之后恢复的次数。
+    searches_after_waiting: Option<usize>,
     /// GitHub 上的最新版本：版本号、程序内容、校验文件。
     release: Option<(&'static str, String, String)>,
 }
@@ -118,7 +124,8 @@ impl World {
         } else {
             env!("CARGO_BIN_EXE_dou").into()
         };
-        let mut child = Command::new(program)
+        let mut command = Command::new(program);
+        command
             .args(args)
             .current_dir(self.home.path())
             .env("DOU_HOME", self.home.path())
@@ -127,9 +134,16 @@ impl World {
             .env("no_proxy", "127.0.0.1")
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()
-            .unwrap();
+            .stderr(Stdio::piped());
+        // 刚复制好的程序，可能还被别的测试正要启动的子进程占着。
+        let mut child = loop {
+            match command.spawn() {
+                Err(e) if e.kind() == std::io::ErrorKind::ExecutableFileBusy => {
+                    std::thread::sleep(std::time::Duration::from_millis(20));
+                }
+                child => break child.unwrap(),
+            }
+        };
         child
             .stdin
             .take()
@@ -383,7 +397,52 @@ fn respond(
             None,
         );
     }
+    if path == "/book/subject_search" {
+        let mut blocked = "";
+        if let Some(left) = &mut site.searches_left {
+            if *left == 0 {
+                blocked = "搜索访问太频繁。";
+                if let Some(more) = site.searches_after_waiting.take() {
+                    *left = more;
+                }
+            } else {
+                *left -= 1;
+            }
+        }
+        let found: Vec<Value> = site
+            .works
+            .values()
+            .filter(|w| {
+                let text = format!("{}{}{}", w["title"], w["author"], w["isbn"]);
+                let mut words = query["search_text"].split_whitespace();
+                blocked.is_empty() && words.all(|word| text.contains(word))
+            })
+            .map(|w| {
+                let people = [&w["author"][0], &w["translator"][0]];
+                let people: Vec<_> = people.iter().filter_map(|p| p.as_str()).collect();
+                let press = w["press"][0].as_str().unwrap();
+                json!({
+                    "tpl_name": "search_subject",
+                    "url": format!("https://book.douban.com/subject/{}/", w["id"].as_str().unwrap()),
+                    "id": w["id"].as_str().unwrap().parse::<u64>().unwrap(),
+                    "title": w["title"], "rating": {"value": 9.1, "count": 10},
+                    "abstract": format!("{} / {press} / 2010-1 / 20.00元", people.join(" / ")),
+                })
+            })
+            .collect();
+        let more = json!({"tpl_name": "search_more", "urls": []});
+        let page = json!({
+            "total": found.len(), "error_info": blocked,
+            "items": std::iter::once(more).chain(found).collect::<Vec<_>>(),
+        });
+        let html = format!("<script>window.__DATA__ = {page};\nwindow.x = {{}};</script>");
+        return (200, Value::String(html), None);
+    }
     if let Some(rest) = path.strip_prefix("/rexxar/api/v2/book/") {
+        if site.blocked_work.is_some_and(|id| rest == id) {
+            let page = "https://sec.douban.com/c".into();
+            return (302, json!({}), Some(("Location", page)));
+        }
         if let Some(work) = rest.strip_suffix("/tags").and_then(|id| site.works.get(id)) {
             let tags = work.get("common_tags").cloned().unwrap_or(json!([]));
             return (200, json!({"tags": tags}), None);
@@ -451,8 +510,7 @@ fn wish_books_become_read_with_their_own_edits() {
     let w = World::new();
     w.plan(EDITED);
     let report = w.ok(&[
-        "plan",
-        "run",
+        "import",
         "plan.csv",
         "--apply",
         "--on-date-change",
@@ -490,7 +548,7 @@ fn wish_books_become_read_with_their_own_edits() {
 fn preview_is_the_default_and_writes_nothing() {
     let w = World::new();
     w.plan(EDITED);
-    let report = w.ok(&["plan", "run", "plan.csv"]);
+    let report = w.ok(&["import", "plan.csv"]);
     assert_eq!(report["summary"], json!({"planned": 2}));
     let set = w.ok(&["set", "4", "--rating", "4"]);
     assert_eq!(set["rows"][0]["after"]["rating"], 4);
@@ -517,7 +575,7 @@ fn status_changes_stop_until_the_user_decides_about_dates() {
     let w = World::new();
     w.plan(EDITED);
     let message = w.fails(
-        &["plan", "run", "plan.csv", "--apply"],
+        &["import", "plan.csv", "--apply"],
         6,
         "date_decision_required",
     );
@@ -525,7 +583,7 @@ fn status_changes_stop_until_the_user_decides_about_dates() {
     assert!(w.posts().is_empty());
 
     w.ok(&["config", "set", "on_date_change", "comment"]);
-    w.ok(&["plan", "run", "plan.csv", "--apply"]);
+    w.ok(&["import", "plan.csv", "--apply"]);
     assert_eq!(
         w.live("1")["comment"],
         "重读仍有收获, 推荐 （想读于 2012-03-04，读过于 2013-05）"
@@ -542,17 +600,17 @@ fn interrupted_plan_resumes_without_repeating_writes() {
     for policy in ["accept", "comment"] {
         let w = World::new();
         w.ok(&["config", "set", "on_date_change", policy]);
-        w.ok(&["plan", "export", "-o", "full.csv"]);
+        w.ok(&["export", "-o", "full.csv"]);
         let csv = std::fs::read_to_string(w.path("full.csv")).unwrap();
         w.plan(&fill_status(&csv, &["1", "2", "3"]));
 
         w.site.lock().unwrap().block_after = Some(1);
-        let (code, out) = w.run(&["plan", "run", "plan.csv", "--apply"]);
+        let (code, out) = w.run(&["import", "plan.csv", "--apply"]);
         assert_eq!(code, 4);
         assert_eq!(out["data"]["summary"], json!({"applied": 1, "pending": 2}));
 
         w.site.lock().unwrap().block_after = None;
-        let resumed = w.ok(&["plan", "run", "plan.csv", "--apply"]);
+        let resumed = w.ok(&["import", "plan.csv", "--apply"]);
         assert_eq!(
             resumed["summary"],
             json!({"applied": 2, "unchanged": 1}),
@@ -587,8 +645,7 @@ fn records_changed_elsewhere_after_export_are_not_overwritten() {
     w.site.lock().unwrap().works.get_mut("1").unwrap()["interest"]["comment"] =
         json!("手机上新写的");
     let (code, out) = w.run(&[
-        "plan",
-        "run",
+        "import",
         "plan.csv",
         "--apply",
         "--on-date-change",
@@ -603,13 +660,12 @@ fn records_changed_elsewhere_after_export_are_not_overwritten() {
 #[test]
 fn reusing_an_applied_plan_with_new_content_is_a_conflict_not_a_silent_skip() {
     let w = World::new();
-    w.ok(&["plan", "export", "-o", "plan.csv"]);
+    w.ok(&["export", "-o", "plan.csv"]);
     let csv = std::fs::read_to_string(w.path("plan.csv")).unwrap();
     let filled = fill_status(&csv, &["1"]);
     w.plan(&filled);
     let run = [
-        "plan",
-        "run",
+        "import",
         "plan.csv",
         "--apply",
         "--on-date-change",
@@ -629,8 +685,7 @@ fn undo_restores_a_batch() {
     let w = World::new();
     w.plan(EDITED);
     let report = w.ok(&[
-        "plan",
-        "run",
+        "import",
         "plan.csv",
         "--apply",
         "--on-date-change",
@@ -730,8 +785,7 @@ fn a_write_that_reads_back_differently_stops_the_batch() {
     w.ok(&["sync"]);
     w.plan("id,new_status\n1,done\n2,done\n");
     let (code, out) = w.run(&[
-        "plan",
-        "run",
+        "import",
         "plan.csv",
         "--apply",
         "--on-date-change",
@@ -760,8 +814,7 @@ fn a_plan_with_any_bad_row_is_rejected_whole() {
         w.plan(bad);
         let message = w.fails(
             &[
-                "plan",
-                "run",
+                "import",
                 "plan.csv",
                 "--apply",
                 "--on-date-change",
@@ -790,7 +843,7 @@ fn sync_keeps_everything_and_reports_the_tag_library() {
         (&first["authors"], &first["press"]),
         (&json!(["某作者"]), &json!(["某出版社"]))
     );
-    let tags = w.ok(&["tags"]);
+    let tags = w.ok(&["tag", "list"]);
     assert_eq!(tags["tags"].as_array().unwrap().len(), 3);
     assert_eq!(tags["untagged_records"], 2);
 
@@ -878,20 +931,20 @@ fn plans_are_kept_in_one_place_by_default() {
             .unwrap()
             .to_path_buf()
     };
-    let exported = w.ok(&["plan", "export", "--status", "想读"]);
+    let exported = w.ok(&["export", "--status", "想读"]);
     assert_eq!(dir_of(&exported), w.path("plans"));
 
     let custom = w.path("elsewhere");
     w.ok(&["config", "set", "plan_dir", custom.to_str().unwrap()]);
-    let exported = w.ok(&["plan", "export"]);
+    let exported = w.ok(&["export"]);
     assert_eq!(dir_of(&exported), custom);
 
     std::fs::write(custom.join("mine.csv"), "id,new_status\n1,done\n").unwrap();
     assert_eq!(
-        w.ok(&["plan", "run", "mine.csv"])["summary"],
+        w.ok(&["import", "mine.csv"])["summary"],
         json!({"planned": 1})
     );
-    w.fails(&["plan", "run", "missing.csv"], 2, "invalid_input");
+    w.fails(&["import", "missing.csv"], 2, "invalid_input");
     w.fails(
         &["config", "set", "plan_dir", "relative/dir"],
         2,
@@ -903,8 +956,8 @@ fn plans_are_kept_in_one_place_by_default() {
 fn files_are_not_overwritten_without_force() {
     let w = World::new();
     w.plan("用户还没执行的内容");
-    w.fails(&["plan", "export", "-o", "plan.csv"], 2, "invalid_input");
-    w.ok(&["plan", "export", "-o", "plan.csv", "--force"]);
+    w.fails(&["export", "-o", "plan.csv"], 2, "invalid_input");
+    w.ok(&["export", "-o", "plan.csv", "--force"]);
     w.ok(&["export", "-o", "backup.json"]);
     w.ok(&["export", "-o", "backup.csv"]);
     let backup: Value =
@@ -969,23 +1022,23 @@ fn updates_install_themselves_and_are_announced_once() {
     // 新程序只是个替身，用原程序看提示。
     std::thread::sleep(std::time::Duration::from_millis(300));
     std::fs::remove_file(w.path(COPY)).unwrap();
-    let (_, first) = w.run(&["tags"]);
+    let (_, first) = w.run(&["tag", "list"]);
     assert!(
         first["notices"][0].as_str().unwrap().contains("99.0.0"),
         "{first}"
     );
-    let (_, second) = w.run(&["tags"]);
+    let (_, second) = w.run(&["tag", "list"]);
     assert_eq!(second["notices"], json!([]));
 }
 
 #[test]
 fn an_excel_plan_is_read_like_a_csv_plan() {
     let w = World::new();
-    let exported = w.ok(&["plan", "export", "--status", "wish"]);
+    let exported = w.ok(&["export", "--status", "wish"]);
     let file = PathBuf::from(exported["file"].as_str().unwrap());
     assert_eq!(file.extension().unwrap(), "xlsx");
     let name = file.file_name().unwrap().to_str().unwrap();
-    let message = w.fails(&["plan", "run", name], 2, "invalid_input");
+    let message = w.fails(&["import", name], 2, "invalid_input");
     assert!(message.contains("颜色"), "{message}");
 
     // 只涂色不填文字：绿色为读过，蓝色为在读，白色不算，文字优先。
@@ -1008,7 +1061,7 @@ fn an_excel_plan_is_read_like_a_csv_plan() {
         ("3", 0xFFFFFF, ""),
         ("4", 0x00B050, "在读"),
     ]);
-    let preview = w.ok(&["plan", "run", "colored.xlsx"]);
+    let preview = w.ok(&["import", "colored.xlsx"]);
     let planned: Vec<_> = preview["rows"]
         .as_array()
         .unwrap()
@@ -1022,7 +1075,7 @@ fn an_excel_plan_is_read_like_a_csv_plan() {
         .collect();
     assert_eq!(planned, [("1", "done"), ("2", "doing"), ("4", "doing")]);
     colored(&[("1", 0x00B050, ""), ("2", 0xFF0000, "")]);
-    let message = w.fails(&["plan", "run", "colored.xlsx"], 2, "invalid_input");
+    let message = w.fails(&["import", "colored.xlsx"], 2, "invalid_input");
     assert!(message.contains("第 3 行"), "{message}");
 
     // 像表格软件那样保存：评分是数字，日期是日期单元格。
@@ -1047,8 +1100,7 @@ fn an_excel_plan_is_read_like_a_csv_plan() {
     book.save(w.path("mine.xlsx")).unwrap();
 
     let done = w.ok(&[
-        "plan",
-        "run",
+        "import",
         "mine.xlsx",
         "--apply",
         "--on-date-change",
@@ -1067,7 +1119,7 @@ fn each_book_can_choose_whether_to_broadcast() {
     w.plan("id,new_status,broadcast\n1,done,☑\n2,done,☐\n3,done,\n");
     let accept = ["--on-date-change", "accept"];
     let run = |extra: &[&str]| {
-        let args = [&["plan", "run", "plan.csv"], extra, &accept].concat();
+        let args = [&["import", "plan.csv"], extra, &accept].concat();
         w.ok(&args)
     };
     let flags = |data: &Value| -> Vec<bool> {
@@ -1089,7 +1141,7 @@ fn each_book_can_choose_whether_to_broadcast() {
     assert!(sent[0] != sent[1] && sent[1] == sent[2], "{sent:?}");
 
     w.plan("id,new_status,broadcast\n1,wish,也许\n");
-    w.fails(&["plan", "run", "plan.csv"], 2, "invalid_input");
+    w.fails(&["import", "plan.csv"], 2, "invalid_input");
 }
 
 #[test]
@@ -1103,8 +1155,7 @@ fn a_dropped_connection_does_not_stop_or_repeat_a_batch() {
         Fault::LostWrite,
     ];
     let done = w.ok(&[
-        "plan",
-        "run",
+        "import",
         "plan.csv",
         "--apply",
         "--on-date-change",
@@ -1162,13 +1213,28 @@ fn books_are_tagged_with_approved_tags_only() {
     w.fails(&["tag", "assign"], 2, "invalid_input");
 
     // 中断后从断点继续。
-    w.site.lock().unwrap().drop_replies = vec![Fault::Read; 3];
-    let (code, _) = w.run(&["tag", "collect"]);
-    assert_eq!(code, 1);
-    assert_eq!(w.ok(&["tag", "collect"])["collected"], 4);
-    assert_eq!(w.ok(&["tag", "collect"])["already_had"], 4);
-    let common = w.ok(&["tag", "common", "--min-books", "1"]);
-    assert_eq!(common["tags"].as_array().unwrap().len(), 5);
+    w.ok(&["sync"]);
+    w.site.lock().unwrap().blocked_work = Some("2");
+    let (code, _) = w.run(&["sync", "--details"]);
+    assert_eq!(code, 4);
+    w.site.lock().unwrap().blocked_work = None;
+    let resumed = w.ok(&["sync", "--details"]);
+    let (had, new) = (
+        &resumed["details"]["already_had"],
+        &resumed["details"]["collected"],
+    );
+    assert!(had.as_u64() > Some(0), "{resumed}");
+    assert_eq!(had.as_u64().unwrap() + new.as_u64().unwrap(), 4);
+    assert_eq!(w.ok(&["sync", "--details"])["details"]["already_had"], 4);
+    let common = w.ok(&["stats", "--by", "common-tag"]);
+    assert_eq!(common["groups"]["common-tag"]["distinct"], 6, "含“无”");
+    let common = w.ok(&["stats", "--by", "common-tag", "--min-books", "2"]);
+    assert_eq!(common["groups"]["common-tag"]["distinct"], 0);
+    let listed = w.ok(&["list", "--details", "--query", "三体"]);
+    assert_eq!(
+        listed["records"][0]["details"]["common_tags"],
+        json!(["科幻", "刘慈欣"])
+    );
 
     std::fs::write(
         w.path("proposal.csv"),
@@ -1177,7 +1243,7 @@ fn books_are_tagged_with_approved_tags_only() {
     .unwrap();
     let proposed = w.ok(&[
         "tag",
-        "propose",
+        "export",
         "--from",
         "proposal.csv",
         "--min-books",
@@ -1193,7 +1259,7 @@ fn books_are_tagged_with_approved_tags_only() {
     assert_eq!(find("科幻")["books"], 2);
 
     // 原样读回：只保留已有的标签。
-    let approved = w.ok(&["tag", "approve", "tags.xlsx"]);
+    let approved = w.ok(&["tag", "import", "tags.xlsx"]);
     assert!(!approved.to_string().contains("科幻"));
 
     // 用户涂绿批准，同时改了名字。
@@ -1211,7 +1277,7 @@ fn books_are_tagged_with_approved_tags_only() {
         .write_row(2, 0, ["☐", "小说", "主题", "", "小说"])
         .unwrap();
     book.save(w.path("filled.xlsx")).unwrap();
-    let approved = w.ok(&["tag", "approve", "filled.xlsx"]);
+    let approved = w.ok(&["tag", "import", "filled.xlsx"]);
     let approved = approved["approved"].as_array().unwrap();
     let mut names: Vec<_> = approved
         .iter()
@@ -1222,7 +1288,7 @@ fn books_are_tagged_with_approved_tags_only() {
 
     let assigned = w.ok(&["tag", "assign", "-o", "tagged.xlsx"]);
     assert_eq!(assigned["usage"]["幻想"], 2);
-    let done = w.ok(&["plan", "run", "tagged.xlsx", "--apply"]);
+    let done = w.ok(&["import", "tagged.xlsx", "--apply"]);
     assert_eq!(done["summary"], json!({"applied": 2}));
     assert_eq!(w.live("2")["tags"], json!(["幻想"]));
     assert_eq!(w.live("2")["comment"], "朋友推荐");
@@ -1239,7 +1305,7 @@ fn books_are_tagged_with_approved_tags_only() {
         (&assigned["books"], &assigned["to_check"]),
         (&json!(1), &json!(1))
     );
-    w.ok(&["plan", "run", "picked.xlsx", "--apply"]);
+    w.ok(&["import", "picked.xlsx", "--apply"]);
     assert_eq!(w.live("4")["tags"], json!(["小说", "幻想"]));
     std::fs::write(w.path("picks.csv"), "id,tags\n4,没批准\n").unwrap();
     w.fails(
@@ -1260,8 +1326,7 @@ fn statistics_count_filtered_books_and_admit_unclear_dates() {
     w.ok(&["set", "4", "--rating", "4", "--apply"]);
     w.plan("id,new_status,read_date\n1,done,2013-05\n2,done,\n");
     w.ok(&[
-        "plan",
-        "run",
+        "import",
         "plan.csv",
         "--apply",
         "--on-date-change",
@@ -1322,4 +1387,171 @@ fn lists_can_be_filtered_and_sorted() {
     assert_eq!(ids(&["--uncommented", "--press", "出版"]), ["3", "1"]);
     assert_eq!(ids(&["--author", "没有这个人"]), [""; 0]);
     assert_eq!(ids(&["--sort", "rating"])[0], "4");
+}
+
+/// 《论自由》有两个译本，都没标记过；《活着》另有一版没标记过。
+fn world_with_editions() -> World {
+    let w = World::new();
+    let mut site = w.site.lock().unwrap();
+    for (id, title, isbn, translator) in [
+        ("20", "论自由", "9787020042494", "甲"),
+        ("21", "论自由（修订版）", "9787506365437", "乙"),
+        ("22", "活着（精装）", "9787108009821", ""),
+    ] {
+        let (id, mut work) = work(id, title, Value::Null);
+        work["isbn"] = json!(isbn);
+        work["translator"] = json!([translator]);
+        site.works.insert(id, work);
+    }
+    drop(site);
+    w
+}
+
+#[test]
+fn search_shows_editions_and_what_is_already_marked() {
+    let w = world_with_editions();
+    let found = w.ok(&["search", "论自由"]);
+    assert_eq!(found["total"], 2);
+    assert_eq!(found["works"][0]["authors"], json!(["某作者", "甲"]));
+    assert_eq!(found["works"][1]["authors"], json!(["某作者", "乙"]));
+    assert_eq!(found["works"][0]["record"], Value::Null);
+
+    let found = w.ok(&["search", "活着"]);
+    let marked: Vec<_> = found["works"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|w| w["record"]["status"].as_str())
+        .collect();
+    assert_eq!(marked, [None, Some("done")]);
+
+    // ISBN 直接定位，并提到标记过的另一版。
+    let found = w.ok(&["search", "978-7-108-00982-1"]);
+    assert_eq!(found["works"][0]["id"], "22");
+    assert_eq!(found["other_editions"][0]["id"], "4");
+    assert_eq!(w.ok(&["search", "9787532736553"])["total"], 0);
+
+    w.site.lock().unwrap().searches_left = Some(0);
+    w.fails(&["search", "三体"], 4, "blocked");
+}
+
+#[test]
+fn unmarked_books_are_added_by_id_isbn_or_link() {
+    let w = world_with_editions();
+    let link = "https://book.douban.com/subject/21/";
+    let args = [
+        "set",
+        "702004249X",
+        link,
+        "--status",
+        "读过",
+        "--rating",
+        "5",
+    ];
+    let preview = w.ok(&args);
+    assert_eq!(preview["rows"][0]["work"]["translators"], json!(["甲"]));
+    assert!(w.posts().is_empty());
+    let added = w.ok(&[&args[..], &["--read-date", "2020", "--apply"]].concat());
+    assert_eq!(added["summary"], json!({"applied": 2}));
+    assert_eq!(w.live("21")["rating"]["value"], 5);
+    let shown = w.ok(&["show", link]);
+    assert_eq!(shown["record"]["read_date"], "2020");
+    assert_eq!(shown["other_editions"][0]["id"], "20");
+
+    // 标记过别的版本时提醒，但不阻止。
+    let (code, out) = w.run(&["set", "22", "--status", "wish", "--apply"]);
+    assert_eq!(code, 0);
+    assert!(out["notices"].to_string().contains("另一个版本"), "{out}");
+    assert_eq!(w.live("22")["status"], "mark");
+
+    w.fails(&["set", "论自由", "--status", "done"], 2, "invalid_input");
+    // 一套书的全本和分册可能共用 ISBN，不能替用户选。
+    w.site.lock().unwrap().works.get_mut("20").unwrap()["isbn"] = json!("9787506365437");
+    let message = w.fails(
+        &["set", "9787506365437", "--status", "done"],
+        2,
+        "invalid_input",
+    );
+    assert!(
+        message.contains("ID 20") && message.contains("ID 21"),
+        "{message}"
+    );
+    w.fails(
+        &["set", "9787532736553", "--status", "done"],
+        2,
+        "invalid_input",
+    );
+    w.fails(&["set", "777", "--status", "done"], 2, "invalid_input");
+    let (code, _) = w.run(&["set", "9", "--rating", "5"]);
+    assert_eq!(code, 5, "新增时要指定状态");
+    w.ok(&["config", "set", "write_batch", "deny"]);
+    w.fails(
+        &["set", "20", "21", "--rating", "4", "--apply"],
+        6,
+        "write_denied",
+    );
+}
+
+#[test]
+fn a_list_of_titles_becomes_a_plan_for_adding_books() {
+    let w = world_with_editions();
+    std::fs::write(
+        w.path("books.txt"),
+        "《论自由》\n\n9787108009821\n没标记过的书 某作者\n三体\n查无此书\nhttps://book.douban.com/subject/22/\n",
+    )
+    .unwrap();
+    // 次数用完后等一会儿，再从断点继续。
+    {
+        let mut site = w.site.lock().unwrap();
+        site.searches_left = Some(1);
+        site.searches_after_waiting = Some(9);
+    }
+    let search = ["search", "--from", "books.txt", "--status", "读过", "-o"];
+    let found = w.ok(&[&search[..], &["found.csv"]].concat());
+    assert_eq!(
+        found["summary"],
+        json!({"choose": 1, "exact": 3, "marked": 1, "not_found": 1})
+    );
+    w.ok(&[&search[..], &["found.xlsx"]].concat());
+
+    // 能确定的已经填好；有两个版本的由用户选一行。
+    let csv = std::fs::read_to_string(w.path("found.csv")).unwrap();
+    w.plan(&fill_status(&csv, &["21"]));
+    let added = w.ok(&["import", "plan.csv", "--apply"]);
+    assert_eq!(added["summary"], json!({"applied": 3}));
+    for (id, status) in [("9", "done"), ("21", "done"), ("22", "done"), ("2", "mark")] {
+        assert_eq!(w.live(id)["status"], status, "{id}");
+    }
+    assert_eq!(w.live("20"), Value::Null);
+    let again = w.ok(&["import", "plan.csv", "--apply"]);
+    assert_eq!(again["summary"], json!({"unchanged": 3}));
+
+    // 整批撤销就是删掉这几条新记录。
+    w.ok(&["undo", added["batch"].as_str().unwrap(), "--apply"]);
+    assert_eq!(w.live("21"), Value::Null);
+
+    // 查找之后又在手机上标记过的，不覆盖。
+    w.site.lock().unwrap().works.get_mut("9").unwrap()["interest"] =
+        interest("doing", "手机上标的", &[], "2026-12-30");
+    let (code, out) = w.run(&["import", "plan.csv", "--apply"]);
+    assert_eq!(code, 5);
+    assert_eq!(out["data"]["summary"]["conflict"], 1);
+    assert_eq!(w.live("9")["comment"], "手机上标的");
+}
+
+#[test]
+fn a_batch_search_that_stays_blocked_keeps_what_it_found() {
+    let w = world_with_editions();
+    w.site.lock().unwrap().searches_left = Some(1);
+    let args = ["search", "--from", "-", "-o", "found.csv"];
+    let blocked = |w: &World| {
+        let (code, out) = w.run_with_input(&args, "没标记过的书\n论自由\n");
+        (code, out["data"]["summary"].clone())
+    };
+    assert_eq!(blocked(&w), (4, json!({"exact": 1, "pending": 1})));
+    let csv = std::fs::read_to_string(w.path("found.csv")).unwrap();
+    assert!(
+        csv.contains("没标记过的书") && csv.contains("还没有查"),
+        "{csv}"
+    );
 }

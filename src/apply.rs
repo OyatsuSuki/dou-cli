@@ -1,7 +1,9 @@
 use crate::config::DatePolicy;
 use crate::douban::Douban;
 use crate::error::{Error, Result};
-use crate::model::{EditState, Patch, Record, Status, WorkKind, check_comment_length};
+use crate::model::{
+    EditState, Patch, Record, Status, Work, WorkKind, check_comment_length, rev_of,
+};
 use crate::store::{Store, WriteLog, now};
 use serde::Serialize;
 
@@ -11,7 +13,7 @@ pub struct Change {
     pub kind: WorkKind,
     pub id: String,
     pub title: String,
-    /// 只有现状与此版本标记一致时才写入。
+    /// 只有现状与此版本标记一致时才写入；`NO_RECORD` 表示应当还没有记录。
     pub expect_rev: Option<String>,
     pub target: Target,
     pub read_date: Option<String>,
@@ -48,6 +50,9 @@ pub enum Outcome {
 pub struct Row {
     pub id: String,
     pub title: String,
+    /// 新增记录时附上作品信息，用来核对版本。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub work: Option<Work>,
     pub outcome: Outcome,
     pub before: Option<EditState>,
     pub after: Option<EditState>,
@@ -60,6 +65,15 @@ pub struct Row {
     pub marked_at_after: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
+}
+
+impl Row {
+    /// 已有记录的书只需要书名；新增的书留下完整信息，供核对版本。
+    fn set_work(&mut self, mut work: Work) {
+        self.title = work.title.clone();
+        work.intro.clear();
+        self.work = self.before.is_none().then_some(work);
+    }
 }
 
 #[derive(Debug, Serialize)]
@@ -114,16 +128,17 @@ pub struct Engine<'a> {
 }
 
 impl Engine<'_> {
-    /// 用给定的现状预览，不访问豆瓣。
+    /// 用给定的现状预览。
     pub fn preview(
         &self,
         changes: &[Change],
-        current: impl Fn(&Change) -> Result<Option<Record>>,
+        current: impl Fn(&Change) -> Result<(Work, Option<Record>)>,
     ) -> Result<Report> {
         let mut rows = Vec::new();
         for change in changes {
-            let before = current(change)?;
+            let (work, before) = current(change)?;
             let mut row = new_row(change, before.as_ref());
+            row.set_work(work);
             match self.decide(change, before.as_ref()) {
                 Ok(Step::Write(after)) => {
                     row.outcome = Outcome::Planned;
@@ -208,9 +223,9 @@ impl Engine<'_> {
 
     fn run_one(&mut self, change: &Change, batch: &str, row: &mut Row) -> Result<()> {
         let (kind, id) = (change.kind, change.id.as_str());
-        let (title, live) = self.douban.my_record(kind, id)?;
-        row.title = title;
+        let (work, live) = self.douban.my_record(kind, id)?;
         row.before = live.as_ref().map(|r| r.state.clone());
+        row.set_work(work);
         row.marked_at_before = live.as_ref().and_then(|r| r.marked_at.clone());
 
         let after = match self.decide(change, live.as_ref())? {
@@ -322,8 +337,7 @@ impl Engine<'_> {
         if same(state, after.as_ref()) || self.already_done(change, state)? {
             return Ok(Step::Skip(Outcome::Unchanged));
         }
-        let rev = state.map(EditState::rev);
-        if change.expect_rev.is_some() && change.expect_rev != rev {
+        if (change.expect_rev.as_ref()).is_some_and(|expected| *expected != rev_of(state)) {
             return Ok(Step::Skip(Outcome::Conflict));
         }
         Ok(Step::Write(after))
@@ -379,9 +393,7 @@ impl Engine<'_> {
         let Some(last) = writes.first() else {
             return Ok(false);
         };
-        if last.before.as_ref().map(EditState::rev).as_ref() != Some(expected)
-            || !same(last.after.as_ref(), state)
-        {
+        if rev_of(last.before.as_ref()) != *expected || !same(last.after.as_ref(), state) {
             return Ok(false);
         }
         let desired = self.desired(
@@ -394,13 +406,14 @@ impl Engine<'_> {
 }
 
 fn same(a: Option<&EditState>, b: Option<&EditState>) -> bool {
-    a.map(EditState::rev) == b.map(EditState::rev)
+    rev_of(a) == rev_of(b)
 }
 
 fn new_row(change: &Change, before: Option<&Record>) -> Row {
     Row {
         id: change.id.clone(),
-        title: before.map_or(change.title.clone(), |r| r.title.clone()),
+        title: change.title.clone(),
+        work: None,
         outcome: Outcome::Pending,
         before: before.map(|r| r.state.clone()),
         after: None,

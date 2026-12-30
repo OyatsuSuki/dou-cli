@@ -1,5 +1,5 @@
 use crate::error::{Error, Result};
-use crate::model::{EditState, Record, Status, WorkKind, normalize_comment};
+use crate::model::{EditState, Record, Status, Work, WorkKind, normalize_comment};
 use crate::session::Session;
 use crate::tagging::Details;
 use serde_json::Value;
@@ -10,6 +10,7 @@ use std::time::{Duration, Instant};
 const MOBILE_UA: &str = "Mozilla/5.0 (iPhone; CPU iPhone OS 17_6 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.6 Mobile/15E148 Safari/604.1";
 const DESKTOP_UA: &str = "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/143.0.0.0 Safari/537.36";
 pub const PAGE_SIZE: usize = 50;
+pub const SEARCH_PAGE_SIZE: usize = 15;
 const WEB_PAGE_SIZE: usize = 15;
 
 /// 测试时把所有请求改发到本机；其他地址一律忽略，以免把登录信息发出去。
@@ -24,6 +25,7 @@ struct Hosts {
     accounts: String,
     www: String,
     book: String,
+    search: String,
 }
 
 impl Hosts {
@@ -35,6 +37,7 @@ impl Hosts {
             accounts: host("accounts"),
             www: host("www"),
             book: host("book"),
+            search: host("search"),
         }
     }
 }
@@ -246,15 +249,14 @@ impl Douban {
         Ok(ids)
     }
 
-    /// 当前账号对一个作品的记录；`None` 表示没有标记过。返回值同时带上作品标题。
+    /// 当前账号对一个作品的记录；`None` 表示没有标记过。
     ///
     /// 不能用作品详情（`book/{id}`）里的 `interest`：网页登录下它总是 null，
     /// 会把已有记录误认成没有标记过。
-    pub fn my_record(&self, kind: WorkKind, id: &str) -> Result<(String, Option<Record>)> {
+    pub fn my_record(&self, kind: WorkKind, id: &str) -> Result<(Work, Option<Record>)> {
         let interest = self.raw_interest(kind, id)?;
         if interest["status"] == "unmark" {
-            let work = self.api(&format!("{}/{id}", kind.as_str()), None)?;
-            return Ok((text(&work["title"]), None));
+            return Ok((self.work(kind, id)?, None));
         }
         let record = parse_record(kind, &interest["subject"], &interest)?;
         if record.id != id {
@@ -263,7 +265,7 @@ impl Douban {
                 record.id
             )));
         }
-        Ok((record.title.clone(), Some(record)))
+        Ok((record.work(), Some(record)))
     }
 
     pub fn raw_interest(&self, kind: WorkKind, id: &str) -> Result<Value> {
@@ -273,16 +275,61 @@ impl Douban {
 
     /// 归类用的线索：简介、丛书、译者，以及其他用户常用的标签。
     pub fn details(&self, kind: WorkKind, id: &str) -> Result<Details> {
-        let path = format!("{}/{id}", kind.as_str());
-        let work = self.api(&path, None)?;
-        let common = self.api(&format!("{path}/tags"), None)?;
+        let work = self.work(kind, id)?;
+        let common = self.api(&format!("{}/{id}/tags", kind.as_str()), None)?;
         Ok(Details {
-            subtitle: list(&work["book_subtitle"]).join(" "),
-            intro: text(&work["intro"]),
-            series: text(&work["book_series"]["title"]),
-            translators: list(&work["translator"]),
+            subtitle: work.subtitle,
+            intro: work.intro,
+            series: work.series,
+            translators: work.translators,
             common_tags: list(&common["tags"]),
         })
+    }
+
+    pub fn work(&self, kind: WorkKind, id: &str) -> Result<Work> {
+        let work = self.api(&format!("{}/{id}", kind.as_str()), None)?;
+        Ok(Work {
+            id: id.into(),
+            title: text(&work["title"]),
+            subtitle: list(&work["book_subtitle"]).join(" "),
+            authors: list(&work["author"]),
+            translators: list(&work["translator"]),
+            press: list(&work["press"]),
+            pubdate: list(&work["pubdate"]).join(" "),
+            series: text(&work["book_series"]["title"]),
+            intro: text(&work["intro"]),
+            douban_rating: score(&work["rating"]),
+            rating_count: work["rating"]["count"].as_u64().unwrap_or_default(),
+        })
+    }
+
+    /// 按书名、作者或 ISBN 搜索。返回从 `start` 起的一页（`SEARCH_PAGE_SIZE` 个），以及总数。
+    ///
+    /// 用的是网页搜索。移动接口 `search/subjects` 查几次就会被拦，而且没有译者。
+    pub fn search(&self, query: &str, start: usize) -> Result<(Vec<Work>, usize)> {
+        let host = &self.hosts.search;
+        let url = format!(
+            "{host}/book/subject_search?search_text={}&cat=1001&start={start}",
+            encode(query)
+        );
+        let cookie = self.session()?.cookie_header();
+        let reply = self.send(&url, host, false, Some(&cookie), None)?;
+        if reply.status == 403 {
+            return Err(Error::Blocked("HTTP 403".into()));
+        }
+        let unexpected = || Error::Parse(format!("搜索页（HTTP {}）里没有结果数据", reply.status));
+        // 结果是嵌在网页脚本里的 JSON，后面还有别的代码。
+        let (_, data) = (reply.body.split_once("window.__DATA__ = ")).ok_or_else(unexpected)?;
+        let mut values = serde_json::Deserializer::from_str(data).into_iter::<Value>();
+        let page = values.next().and_then(|v| v.ok()).ok_or_else(unexpected)?;
+        if let Some(message) = page["error_info"].as_str().filter(|m| !m.is_empty()) {
+            return Err(Error::Blocked(message.into()));
+        }
+        let (Some(items), Some(total)) = (page["items"].as_array(), page["total"].as_u64()) else {
+            return Err(unexpected());
+        };
+        let works = items.iter().filter_map(parse_found).collect();
+        Ok((works, total as usize))
     }
 
     /// 参数以豆瓣移动网页自己的标记脚本为准（`talion/js/card/interest.js`）：
@@ -463,6 +510,59 @@ fn read_json(reply: &Reply) -> Result<Value> {
     Ok(json)
 }
 
+/// 一条搜索结果；作者、出品方等不是作品的条目返回 `None`。
+fn parse_found(item: &Value) -> Option<Work> {
+    item["url"].as_str().filter(|u| u.contains("/subject/"))?;
+    let id = item["id"].as_u64()?.to_string();
+    let title = text(&item["title"]);
+    let (title, subtitle) = title.split_once(" : ").unwrap_or((&title, ""));
+    let (authors, press, pubdate) = split_abstract(&text(&item["abstract"]));
+    Some(Work {
+        id,
+        title: title.trim().into(),
+        subtitle: subtitle.trim().into(),
+        authors,
+        press,
+        pubdate,
+        douban_rating: score(&item["rating"]),
+        rating_count: item["rating"]["count"].as_u64().unwrap_or_default(),
+        ..Work::default()
+    })
+}
+
+/// 说明形如“[德] 康德 / 邓晓芒 译 / 人民出版社 / 2017-3 / 69.00”，价格可能没有。
+/// 作者和译者没有可靠的区分，一起放在作者里。
+fn split_abstract(info: &str) -> (Vec<String>, Vec<String>, String) {
+    let mut parts: Vec<String> = info.split(" / ").map(|p| p.trim().to_string()).collect();
+    let is_date = |p: &String| {
+        let digits = p.bytes().take_while(u8::is_ascii_digit).count();
+        digits == 4 && matches!(p[4..].chars().next(), None | Some('-' | '/' | '年'))
+    };
+    let Some(at) = parts.iter().rposition(is_date) else {
+        return (parts, Vec::new(), String::new());
+    };
+    let pubdate = parts[at].clone();
+    parts.truncate(at);
+    let press = parts.pop().into_iter().collect();
+    (parts, press, pubdate)
+}
+
+/// 豆瓣评分；人数不足时豆瓣返回 0。
+fn score(rating: &Value) -> Option<f64> {
+    rating["value"].as_f64().filter(|v| *v > 0.0)
+}
+
+fn encode(text: &str) -> String {
+    text.bytes()
+        .map(|b| match b {
+            b'0'..=b'9' | b'A'..=b'Z' | b'a'..=b'z' | b'-' | b'.' | b'_' | b'~' => {
+                char::from(b).to_string()
+            }
+            _ => format!("%{b:02X}"),
+        })
+        .collect()
+}
+
 fn text(value: &Value) -> String {
     value.as_str().unwrap_or_default().trim().to_string()
 }
@@ -519,4 +619,33 @@ fn parse_record(kind: WorkKind, work: &Value, interest: &Value) -> Result<Record
         marked_at: Some(text(&interest["create_time"])).filter(|t| !t.is_empty()),
         read_date: None,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn search_results_are_split_into_people_press_and_date() {
+        let strings = |list: &[&str]| list.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        for (info, people, press, date) in [
+            (
+                "[德] 康德 / 邓晓芒 译 / 人民出版社 / 2017-3 / 69.00",
+                strings(&["[德] 康德", "邓晓芒 译"]),
+                strings(&["人民出版社"]),
+                "2017-3",
+            ),
+            (
+                "馬丁・海德格 / 臺北 : 桂冠圖書 / 1994",
+                strings(&["馬丁・海德格"]),
+                strings(&["臺北 : 桂冠圖書"]),
+                "1994",
+            ),
+            ("佚名", strings(&["佚名"]), Vec::new(), ""),
+        ] {
+            assert_eq!(split_abstract(info), (people, press, date.to_string()));
+        }
+        let maker = serde_json::json!({"id": 1, "url": "https://book.douban.com/producers/1/"});
+        assert_eq!(parse_found(&maker), None);
+    }
 }

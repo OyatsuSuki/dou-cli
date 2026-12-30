@@ -212,7 +212,7 @@ pub fn merge(tags: &[Tag], existing: &[String], picked: &[String]) -> Result<Vec
     for name in picked {
         let Some(tag) = tags.iter().find(|t| t.is_called(name)) else {
             return invalid(format!(
-                "标签“{name}”不在标签表里。请先用 dou tag propose 申请、dou tag approve 批准"
+                "标签“{name}”不在标签表里。请先用 dou tag export 申请、dou tag import 读回批准结果"
             ));
         };
         if !merged.contains(&tag.name) {

@@ -14,7 +14,7 @@
 
 豆瓣的“想读”里常常积着几百本书，其中不少早就读完了，只是没有回去改。在网页上要一本一本点开。dou 把它们导出成一张表，你在表里选好哪些读过、哪些在读，顺手填上评分和短评，再一次写回豆瓣。
 
-它也能查询、备份和修改单本记录。命令默认输出 JSON，方便 AI agent 调用；加 `--table` 则显示成表格。目前只处理图书。这不是豆瓣官方的工具。
+它也能按书名或 ISBN 找书并新增标记，查询、统计、备份和修改已有的记录。命令默认输出 JSON，方便 AI agent 调用；加 `--table` 则显示成表格。目前只处理图书。这不是豆瓣官方的工具。
 
 ## 安装
 
@@ -53,7 +53,7 @@ dou sync
 **2. 导出清单。** 命令会输出文件的位置，默认统一存放在一个目录里。
 
 ```bash
-dou plan export --status 想读
+dou export --status 想读
 ```
 
 **3. 填表。** 用 Excel、WPS、LibreOffice 或 OnlyOffice 打开，在黄色表头的列里填写，留空表示不改。选好状态后整行会变色：绿色是读过，蓝色是在读。
@@ -65,8 +65,8 @@ dou plan export --status 想读
 **4. 预览，再写入。** 只写文件名也可以，dou 会到清单目录里找。
 
 ```bash
-dou plan run wish-20261230-140000.xlsx --table     # 只预览
-dou plan run wish-20261230-140000.xlsx --apply     # 写入豆瓣
+dou import wish-20261230-140000.xlsx --table     # 只预览
+dou import wish-20261230-140000.xlsx --apply     # 写入豆瓣
 ```
 
 <p align="center"><img src="docs/assets/preview.png" width="560" alt="预览结果：逐本列出状态、评分、短评和标签的变化"></p>
@@ -86,16 +86,37 @@ dou plan run wish-20261230-140000.xlsx --apply     # 写入豆瓣
 
 想要 CSV 时用 `-o 文件名.csv` 导出。
 
+## 找书并新增标记
+
+```bash
+dou search 存在与时间 陈嘉映 --table             # 书名、作者、译者都可以搜
+dou set 25939476 --status 读过 --rating 5        # 用搜到的 ID 标记
+dou set 9787020042494 --status 想读              # 也可以直接用 ISBN 或豆瓣链接
+```
+
+`dou set` 既能修改已有的记录，也能新增。写多个 ID 就一次标记多本。搜索结果会标出你已经标记过的书；要加的书如果标记过别的版本，预览时会提醒，但不阻止。
+
+同一本书往往有许多版本，dou 不替你选。ISBN 也可能对应几本，例如一套书的全本和各分册，这时会列出来让你改用 ID。
+
+**一次加很多本。** 把书名、ISBN 或链接写进文本文件，每行一本，书名后面可以加作者：
+
+```bash
+dou search --from 书单.txt --status 读过         # 逐个查找，存成修改清单
+dou import search-20261230-150000.xlsx --apply   # 核对之后写入
+```
+
+能确定是哪一本的，已经填好 `--status` 给的状态；有几个版本的，在要的那一行选“新状态”，其余留空。“说明”列写着哪些需要核对。
+
 ## 用标签归类
 
 豆瓣没有现成的学科分类，但每本书都有其他用户常用的标签、简介和丛书信息。dou 用这些线索给出候选，由你决定用哪些标签，再批量写回去。
 
 ```bash
-dou tag collect                  # 收集线索，只读；约每本 2 秒，中断后可继续
-dou tag propose                  # 导出标签表，勾选要用的标签
-dou tag approve <标签表>.xlsx    # 读回你批准的标签
+dou sync --details               # 收集线索，只读；约每本 2 秒，中断后可继续
+dou tag export                   # 导出标签表，勾选要用的标签
+dou tag import <标签表>.xlsx     # 读回你批准的标签
 dou tag assign                   # 生成填好标签的清单，供你审核
-dou plan run <清单>.xlsx --apply # 写入豆瓣
+dou import <清单>.xlsx --apply   # 写入豆瓣
 ```
 
 你在豆瓣上已有的标签会直接复用。新标签默认至少适用 5 本书才会列入候选，并且要经你批准；其他命令写入时如果会新建标签，也会先停下。标签表里可以改名，把两行改成同一个名字就是合并；也可以把“批准”格子涂成绿色代替勾选。
@@ -120,21 +141,29 @@ dou stats --table                                  # 概览：状态、年份、
 dou stats --status 读过 --by month --by author     # 只看某几项
 ```
 
-`list`、`stats` 和导出清单用同一套筛选条件：`--status`、`--tag`、`--untagged`、`--query`、`--author`、`--press`、`--rating`（`-` 为没有评分）、`--min-rating`、`--commented`、`--uncommented`、`--marked-before`、`--marked-after`。`list` 还可以用 `--sort` 按标记日期、评分、书名或出版时间排序。
+`list`、`stats` 和 `export` 用同一套筛选条件：`--status`、`--tag`、`--untagged`、`--query`、`--author`、`--press`、`--rating`（`-` 为没有评分）、`--min-rating`、`--commented`、`--uncommented`、`--marked-before`、`--marked-after`。`list` 还可以用 `--sort` 按标记日期、评分、书名或出版时间排序。
 
 年份和月份优先用你填的“读过日期”，没填的用标记日期。批量改过状态的书，标记日期是改的那天，统计时会提示有多少本是这种情况。同一位作者的“[德]谢林”“[德] 谢林”会合并计数；标签表里有这个人时，外文写法也会合并。
 
-## 其他命令
+## 全部命令
 
-```bash
-dou list --untagged --marked-before 2016-01-01     # 筛选本地记录
-dou tags                                           # 标签和使用次数
-dou set 2567698 --status 读过 --rating 5 --comment "短评"
-dou delete 2567698
-dou history                                        # 写入历史和批次号
-dou undo <批次号>
-dou export -o backup.json                          # 备份，也支持 .csv
-```
+| 用途 | 命令 | 说明 |
+|---|---|---|
+| 查找和查看 | `dou search` | 在豆瓣上找书 |
+| | `dou show <书>` | 一本书的信息、你的记录和标记过的其他版本 |
+| | `dou list` | 筛选本地记录；`--details` 附上简介和常用标签 |
+| | `dou stats` | 统计本地记录 |
+| 修改 | `dou set <书>…` | 新增或修改 |
+| | `dou delete <书>…` | 删除 |
+| | `dou export` | 导出修改清单；`-o backup.json` 则是备份 |
+| | `dou import <清单>` | 读回清单，预览或写入 |
+| | `dou history`、`dou undo <批次号>` | 写入历史和撤销 |
+| 标签表 | `dou tag list`、`export`、`import`、`assign` | 查看、申请、批准标签，给书归类 |
+| 本机 | `dou sync` | 同步记录；`--details` 再收集归类线索 |
+| | `dou login`、`logout`、`whoami` | 账号 |
+| | `dou config`、`dou update` | 配置和更新 |
+
+`<书>` 可以是作品 ID、ISBN 或豆瓣链接。
 
 会修改豆瓣的命令都默认只预览，加 `--apply` 才写入。
 
@@ -178,8 +207,8 @@ dou config set auto_update off         # 不检查
 
 | 名称 | 默认值 | 说明 |
 |---|---|---|
-| `write_single` | `preview` | `dou set`：`deny` 禁止写入，`preview` 默认只预览，`apply` 直接写入 |
-| `write_batch` | `preview` | `dou plan run` 和 `dou undo`，取值同上 |
+| `write_single` | `preview` | 只写了一本的 `dou set`：`deny` 禁止写入，`preview` 默认只预览，`apply` 直接写入 |
+| `write_batch` | `preview` | `dou import`、`dou undo` 和写了多本的 `dou set`，取值同上 |
 | `write_delete` | `preview` | `dou delete`，取值同上 |
 | `broadcast` | `false` | 修改时是否发广播 |
 | `on_date_change` | `ask` | 标记日期会改变时：`ask` 停下询问，`accept` 接受，`comment` 附在短评末尾 |

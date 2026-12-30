@@ -76,6 +76,13 @@ pub struct EditState {
     pub private: bool,
 }
 
+/// 没有记录时的版本标记。
+pub const NO_RECORD: &str = "none";
+
+pub fn rev_of(state: Option<&EditState>) -> String {
+    state.map_or(NO_RECORD.into(), EditState::rev)
+}
+
 impl EditState {
     /// 版本标记。标签顺序和首尾空白不影响结果。
     /// 以字母开头，避免电子表格软件把它当成数字改写。
@@ -119,6 +126,185 @@ pub struct Record {
     pub marked_at: Option<String>,
     /// 只存在本地的读过日期。
     pub read_date: Option<String>,
+}
+
+impl Record {
+    pub fn work(&self) -> Work {
+        Work {
+            id: self.id.clone(),
+            title: self.title.clone(),
+            authors: self.authors.clone(),
+            press: self.press.clone(),
+            pubdate: self.pubdate.clone(),
+            ..Work::default()
+        }
+    }
+}
+
+/// 作品的公开信息，与个人记录无关。搜索结果里只有其中一部分，缺少的为空。
+#[derive(Debug, Clone, Default, PartialEq, Serialize)]
+pub struct Work {
+    pub id: String,
+    pub title: String,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub subtitle: String,
+    pub authors: Vec<String>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub translators: Vec<String>,
+    pub press: Vec<String>,
+    pub pubdate: String,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub series: String,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub intro: String,
+    /// 豆瓣评分，满分 10；`None` 表示评价人数不足。
+    pub douban_rating: Option<f64>,
+    pub rating_count: u64,
+}
+
+impl Work {
+    /// 副标题、作者、译者、出版社和时间，用来分辨版本。
+    pub fn edition(&self) -> String {
+        let translators = match self.translators.join("、") {
+            names if names.is_empty() => names,
+            names => format!("{names} 译"),
+        };
+        [
+            self.subtitle.clone(),
+            self.authors.join("、"),
+            translators,
+            self.press.join("、"),
+            self.pubdate.clone(),
+        ]
+        .into_iter()
+        .filter(|part| !part.is_empty())
+        .collect::<Vec<_>>()
+        .join(" / ")
+    }
+
+    /// 是否看起来是同一本书的不同版本：书名相同，作者也对得上。
+    pub fn is_edition_of(&self, other: &Work) -> bool {
+        let names =
+            |w: &Work| -> Vec<String> { w.authors.iter().filter_map(|a| family_name(a)).collect() };
+        let (mine, theirs) = (names(self), names(other));
+        bare_title(&self.title) == bare_title(&other.title)
+            && (mine.is_empty() || theirs.is_empty() || mine.iter().any(|a| theirs.contains(a)))
+    }
+}
+
+/// 用来粗略比对的名字：“康德”“[德] 伊曼努尔·康德”“康德 著”都得到“康德”。
+fn family_name(name: &str) -> Option<String> {
+    const ROLES: [&str; 11] = [
+        "著", "原著", "编", "编著", "主编", "译", "合译", "译注", "校", "修订", "注",
+    ];
+    let name = without_brackets(name).to_lowercase();
+    let mut words = name.split_whitespace().filter(|w| !ROLES.contains(w));
+    let last = words.next_back()?.rsplit(['·', '•', '・']).next()?;
+    Some(last.to_string())
+}
+
+/// 去掉书名号、空白和括号里的版本说明，“存在与时间（修订译本）”与“存在与时间”视为同名。
+pub fn bare_title(title: &str) -> String {
+    without_brackets(title)
+        .chars()
+        .filter(|c| !c.is_whitespace() && !matches!(c, '《' | '》'))
+        .flat_map(char::to_lowercase)
+        .collect()
+}
+
+fn without_brackets(text: &str) -> String {
+    let mut depth = 0;
+    let mut kept = String::new();
+    for c in text.chars() {
+        match c {
+            '(' | '（' | '[' | '【' => depth += 1,
+            ')' | '）' | ']' | '】' => depth -= 1,
+            _ if depth <= 0 => kept.push(c),
+            _ => {}
+        }
+    }
+    kept
+}
+
+/// 指明一个作品的写法。
+#[derive(Debug, PartialEq, Eq)]
+pub enum Reference {
+    Id(String),
+    /// 13 位，不带连字符。
+    Isbn(String),
+}
+
+impl Reference {
+    /// 接受作品 ID、ISBN 和豆瓣链接。
+    pub fn parse(text: &str) -> Result<Self> {
+        let is_id = |t: &str| (1..10).contains(&t.len()) && t.bytes().all(|b| b.is_ascii_digit());
+        if is_id(text) {
+            return Ok(Reference::Id(text.into()));
+        }
+        Self::parse_exact(text).map_or_else(
+            || {
+                invalid(format!(
+                    "“{text}”不是作品 ID、ISBN 或豆瓣链接。可以先用 dou search 按书名查找"
+                ))
+            },
+            Ok,
+        )
+    }
+
+    /// 只认 ISBN 和豆瓣链接：像 `1984` 这样的短数字也可能是书名。
+    pub fn parse_exact(text: &str) -> Option<Self> {
+        if let Some((_, path)) = text.split_once("douban.com/") {
+            let rest = ["subject/", "book/"]
+                .iter()
+                .find_map(|p| path.split_once(p))?
+                .1;
+            let id: String = rest.chars().take_while(char::is_ascii_digit).collect();
+            return (!id.is_empty()).then_some(Reference::Id(id));
+        }
+        isbn13(text).map(Reference::Isbn)
+    }
+}
+
+/// 校验 ISBN；旧的 10 位写法换算成 13 位。
+fn isbn13(text: &str) -> Option<String> {
+    let text: String = text.chars().filter(|c| !matches!(c, '-' | ' ')).collect();
+    let digits: Vec<u32> = text
+        .chars()
+        .enumerate()
+        .map(|(i, c)| match c {
+            'X' | 'x' if i == 9 => Some(10),
+            _ => c.to_digit(10),
+        })
+        .collect::<Option<_>>()?;
+    let check = |digits: &[u32]| {
+        let sum: u32 = digits
+            .iter()
+            .zip([1, 3].iter().cycle())
+            .map(|(d, w)| d * w)
+            .sum();
+        (10 - sum % 10) % 10
+    };
+    match digits.len() {
+        13 if (text.starts_with("978") || text.starts_with("979"))
+            && check(&digits[..12]) == digits[12] =>
+        {
+            Some(text)
+        }
+        10 if digits
+            .iter()
+            .zip((1..=10).rev())
+            .map(|(d, w)| d * w)
+            .sum::<u32>()
+            % 11
+            == 0 =>
+        {
+            let mut full = vec![9, 7, 8];
+            full.extend(&digits[..9]);
+            full.push(check(&full));
+            Some(full.iter().map(u32::to_string).collect())
+        }
+        _ => None,
+    }
 }
 
 /// 对记录的部分修改。外层 `None` 表示不改。
@@ -336,5 +522,54 @@ mod tests {
             parse_tags("经济，历史 经济、小说"),
             ["经济", "历史", "小说"]
         );
+    }
+
+    #[test]
+    fn isbns_and_links_identify_a_work() {
+        let isbn = Reference::Isbn("9787020042494".into());
+        for text in [
+            "9787020042494",
+            "978-7-02-004249-4",
+            "702004249X",
+            "7-02-004249-x",
+        ] {
+            assert_eq!(Reference::parse(text).unwrap(), isbn, "{text}");
+        }
+        assert_eq!(
+            Reference::parse("080442957X").unwrap(),
+            Reference::Isbn("9780804429573".into())
+        );
+        for text in [
+            "https://book.douban.com/subject/1084336/?from=x",
+            "https://m.douban.com/book/subject/1084336/",
+            "https://www.douban.com/doubanapp/dispatch/book/1084336",
+            "1084336",
+        ] {
+            assert_eq!(
+                Reference::parse(text).unwrap(),
+                Reference::Id("1084336".into())
+            );
+        }
+        for text in ["9787020042495", "小王子", "", "7020042495"] {
+            assert!(Reference::parse(text).is_err(), "{text}");
+        }
+        assert_eq!(Reference::parse_exact("1984"), None);
+    }
+
+    #[test]
+    fn editions_share_a_title_and_an_author() {
+        let work = |title: &str, author: &str| Work {
+            title: title.into(),
+            authors: vec![author.into()],
+            ..Work::default()
+        };
+        let book = work("纯粹理性批判", "康德");
+        assert!(book.is_edition_of(&work("纯粹理性批判（注释本）", "[德] 伊曼努尔·康德")));
+        assert!(book.is_edition_of(&work("纯粹 理性批判", "[德]康德")));
+        assert!(!book.is_edition_of(&work("实践理性批判", "康德")));
+        assert!(!work("美学", "黑格尔").is_edition_of(&work("美学", "朱光潜")));
+        assert!(!work("美学", "甲 译").is_edition_of(&work("美学", "乙 译")));
+        assert!(work("美学", "黑格尔（G. W. F. Hegel）").is_edition_of(&work("美学", "黑格尔")));
+        assert!(work("美学", "黑格尔 著").is_edition_of(&work("美学", "[德]黑格尔")));
     }
 }

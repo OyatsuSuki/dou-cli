@@ -2,9 +2,9 @@
 
 use crate::error::{Result, invalid};
 use crate::model::Record;
-use crate::tagging::{Group, Tag};
+use crate::tagging::{Details, Group, Tag};
 use serde::Serialize;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Dimension {
@@ -16,11 +16,20 @@ pub enum Dimension {
     Press,
     Tag,
     PubYear,
+    CommonTag,
 }
 
 impl Dimension {
-    pub const NAMES: [&str; 8] = [
-        "status", "year", "month", "rating", "author", "press", "tag", "pub-year",
+    pub const NAMES: [&str; 9] = [
+        "status",
+        "year",
+        "month",
+        "rating",
+        "author",
+        "press",
+        "tag",
+        "pub-year",
+        "common-tag",
     ];
 
     /// 不指定维度时显示的概览。
@@ -47,23 +56,26 @@ impl Dimension {
             "出版社",
             "标签",
             "出版年份",
+            "常用标签",
         ][self as usize]
     }
 
     pub fn parse(name: &str) -> Result<Self> {
         use Dimension::*;
-        [Status, Year, Month, Rating, Author, Press, Tag, PubYear]
-            .into_iter()
-            .find(|d| d.name() == name)
-            .map_or_else(
-                || {
-                    invalid(format!(
-                        "无法按“{name}”统计，可用：{}",
-                        Self::NAMES.join("、")
-                    ))
-                },
-                Ok,
-            )
+        [
+            Status, Year, Month, Rating, Author, Press, Tag, PubYear, CommonTag,
+        ]
+        .into_iter()
+        .find(|d| d.name() == name)
+        .map_or_else(
+            || {
+                invalid(format!(
+                    "无法按“{name}”统计，可用：{}",
+                    Self::NAMES.join("、")
+                ))
+            },
+            Ok,
+        )
     }
 
     /// 年月、评分有自己的顺序，其余按数量排。
@@ -82,10 +94,15 @@ pub struct Count {
 }
 
 /// 一本书可以属于几个作者或标签，每个各计一次。空值归为“无”。
-pub fn count(records: &[Record], by: Dimension, tags: &[Tag]) -> Vec<Count> {
+pub fn count(
+    records: &[Record],
+    by: Dimension,
+    tags: &[Tag],
+    details: &HashMap<String, Details>,
+) -> Vec<Count> {
     let mut counts: BTreeMap<String, usize> = BTreeMap::new();
     for record in records {
-        let mut names = names(record, by, tags);
+        let mut names = names(record, by, tags, details);
         names.retain(|n| !n.is_empty());
         if names.is_empty() {
             names.insert("无".into());
@@ -106,7 +123,12 @@ pub fn count(records: &[Record], by: Dimension, tags: &[Tag]) -> Vec<Count> {
     counts
 }
 
-fn names(record: &Record, by: Dimension, tags: &[Tag]) -> BTreeSet<String> {
+fn names(
+    record: &Record,
+    by: Dimension,
+    tags: &[Tag],
+    details: &HashMap<String, Details>,
+) -> BTreeSet<String> {
     let date = record.read_date.as_deref().or(record.marked_at.as_deref());
     let prefix = |n: usize| {
         date.and_then(|d| d.get(..n))
@@ -126,6 +148,9 @@ fn names(record: &Record, by: Dimension, tags: &[Tag]) -> BTreeSet<String> {
         Dimension::Author => record.authors.iter().map(|a| author(a, tags)).collect(),
         Dimension::Press => record.press.iter().map(|p| p.trim().to_string()).collect(),
         Dimension::Tag => record.state.tags.iter().cloned().collect(),
+        Dimension::CommonTag => (details.get(&record.id))
+            .map(|d| d.common_tags.iter().cloned().collect())
+            .unwrap_or_default(),
         Dimension::PubYear => one(record
             .pubdate
             .get(..4)

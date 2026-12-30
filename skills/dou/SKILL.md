@@ -1,6 +1,6 @@
 ---
 name: dou
-description: 用 dou 命令查询、备份和修改用户自己的豆瓣图书记录，包括想读/在读/读过状态、评分、短评和标签。用户提到豆瓣书单、想读清单、标记读过、整理标签、豆瓣读书备份或撤销豆瓣改动时使用。
+description: 用 dou 命令在豆瓣上找书，新增、查询、备份和修改用户自己的图书记录，包括想读/在读/读过状态、评分、短评和标签。用户提到豆瓣书单、把某本书加到想读、想读清单、标记读过、整理标签、豆瓣读书备份或撤销豆瓣改动时使用。
 ---
 
 # dou
@@ -14,15 +14,23 @@ description: 用 dou 命令查询、备份和修改用户自己的豆瓣图书�
 
 ## 查询
 
-先 `dou sync`，再用 `dou list` 和 `dou tags` 查本地数据。筛选：`--status`、`--tag`、`--untagged`、`--query`、`--marked-before`、`--marked-after`、`--author`、`--press`、`--rating`（`-` 为没有评分）、`--min-rating`、`--commented`、`--uncommented`。`--sort` 可选 marked、rating、title、pubdate。
+先 `dou sync`，再用 `dou list` 查本地数据；单独一本用 `dou show <书>`，它直接读豆瓣。`<书>` 可以是作品 ID、ISBN 或豆瓣链接，`set`、`delete` 同样适用。筛选：`--status`、`--tag`、`--untagged`、`--query`、`--marked-before`、`--marked-after`、`--author`、`--press`、`--rating`（`-` 为没有评分）、`--min-rating`、`--commented`、`--uncommented`。`--sort` 可选 marked、rating、title、pubdate。
 
-数量、分布、排行这类问题用 `dou stats`，不要自己数。`--by` 可重复，可选 status、year、month、rating、author、press、tag、pub-year；`distinct` 是总项数，`counts` 只列前 10 项，要全部时加 `--limit 0`。`dou list` 默认返回 50 条，`total` 大于 `returned` 时加 `--all`。
+数量、分布、排行这类问题用 `dou stats`，不要自己数。`--by` 可重复，可选 status、year、month、rating、author、press、tag、pub-year、common-tag；`distinct` 是总项数，`counts` 只列前 10 项，要全部时加 `--limit 0`。`dou list` 默认返回 50 条，`total` 大于 `returned` 时加 `--all`。
+
+## 新增标记
+
+`dou search <书名 作者>` 找到作品，再 `dou set <ID> --status 读过 --rating 5`，预览后加 `--apply`。`set` 对没有标记过的书就是新增，必须指定状态。写多个 ID 可以一次标记多本。
+
+- 搜索结果里有几个版本时，列出作者（含译者）、出版社和年份让用户选；用户已经说清版本时才自己决定。
+- 每个结果的 `record` 是用户已有的记录，`other_editions` 是用户标记过的其他版本。已经有别的版本时告诉用户，由用户决定还要不要加。
+- 用户给出一串书时，写成文本文件（每行一个书名、ISBN 或链接），运行 `dou search --from <文件> --status 读过`。`result` 为 `exact` 的已经填好状态；`choose` 的问用户选哪一版；`not_found` 的告诉用户；`pending` 的稍后再查。然后让用户在生成的清单里填写，或者由你写一份只含 `id,new_status,…` 的 CSV，再 `dou import`。
 
 ## 批量修改
 
-1. 导出清单。用户自己填表时用 `dou plan export --status 想读`，得到带下拉框的 Excel 文件，把输出里的路径告诉用户；由你填写时加 `-o <文件>.csv`。
-2. 由用户判断哪些书读过，豆瓣上没有这个信息。可以按作者、年份分组列出，方便用户确认；把用户的回答填入 `new_status`、`new_rating`、`new_comment`、`new_tags`、`read_date`。留空表示不改，`-` 表示清空，`new_tags` 会替换全部原有标签。选标签时优先用 `dou tags` 里已有的词。
-3. `dou plan run <文件>` 预览，把改动概要告诉用户。
+1. 导出清单。用户自己填表时用 `dou export --status 想读`，得到带下拉框的 Excel 文件，把输出里的路径告诉用户；由你填写时加 `-o <文件>.csv`。
+2. 由用户判断哪些书读过，豆瓣上没有这个信息。可以按作者、年份分组列出，方便用户确认；把用户的回答填入 `new_status`、`new_rating`、`new_comment`、`new_tags`、`read_date`。留空表示不改，`-` 表示清空，`new_tags` 会替换全部原有标签。选标签时优先用 `dou tag list` 里已有的词。
+3. `dou import <文件>` 预览，把改动概要告诉用户。
 4. 用户同意后加 `--apply`。每本书约 3 秒。
 
 也可以自己生成 CSV，只有 `id` 列是必需的。
@@ -33,16 +41,12 @@ description: 用 dou 命令查询、备份和修改用户自己的豆瓣图书�
 
 ## 用标签归类
 
-1. `dou tags` 查看已有的和批准过的标签。优先复用；一个都没有时告诉用户，经用户同意再申请新标签。
-2. `dou tag collect` 收集线索，每本约 2 秒，中断后重跑会继续。
-3. 申请标签：看 `dou tag common --min-books 3` 和 `dou tag books`，整理出候选 CSV（列 `name,group,aliases,note`）。`group` 为 主题、人物、体裁、语言；`aliases` 用 `|` 分隔，写上同义词和人名的各种写法（包括外文和所有格，如 `Schelling|Schellings`）；去掉“赠书”“已有”这类与内容无关的词。语言标签命名为 德语、英语、法语、日语、意大利语、西班牙语，只标外文书。
-4. `dou tag propose --from <候选>.csv` 导出标签表交给用户勾选。用户填好后运行 `dou tag approve <文件>`。不要替用户勾选。
-5. 逐本归类：分批读 `dou tag books --limit 50 --offset N`，其中 `suggested` 是按规则匹配的结果，可能有错，要结合书名、简介和常用标签判断。每本约 3 到 5 个，没有合适的就留空。结果写成 CSV（列 `id,tags,unsure`），把握不大时在 `unsure` 里写原因。
+1. `dou tag list` 查看已有的和批准过的标签。优先复用；一个都没有时告诉用户，经用户同意再申请新标签。
+2. `dou sync --details` 收集线索，每本约 2 秒，中断后重跑会继续。
+3. 申请标签：看 `dou stats --by common-tag --min-books 3 --limit 0` 和 `dou list --details`，整理出候选 CSV（列 `name,group,aliases,note`）。`group` 为 主题、人物、体裁、语言；`aliases` 用 `|` 分隔，写上同义词和人名的各种写法（包括外文和所有格，如 `Schelling|Schellings`）；去掉“赠书”“已有”这类与内容无关的词。语言标签命名为 德语、英语、法语、日语、意大利语、西班牙语，只标外文书。
+4. `dou tag export --from <候选>.csv` 导出标签表交给用户勾选。用户填好后运行 `dou tag import <文件>`。不要替用户勾选。
+5. 逐本归类：分批读 `dou list --details --limit 50 --offset N`，其中 `suggested_tags` 是按规则匹配的结果，可能有错，要结合书名、简介和常用标签判断。每本约 3 到 5 个，没有合适的就留空。结果写成 CSV（列 `id,tags,unsure`），把握不大时在 `unsure` 里写原因。
 6. `dou tag assign --from <结果>.csv` 生成清单，请用户审核，然后按“批量修改”的步骤预览和写入。
-
-## 修改一本
-
-`dou set <id> --status 读过 --rating 5`，预览后加 `--apply`。
 
 ## 需要用户决定的情况
 
@@ -54,6 +58,6 @@ description: 用 dou 命令查询、备份和修改用户自己的豆瓣图书�
 ## 结果
 
 - `summary` 里有 `conflict`：这些书在导出清单后又被改过。重新 `dou sync` 并导出这几本。
-- `unverified`：已提交但没确认成功。用 `dou inspect <id>` 查看现状，再决定下一步。
+- `unverified`：已提交但没确认成功。用 `dou show <id>` 查看现状，再决定下一步。
 - `pending`：因限流、断网等提前停下。退出码为 4 时先等一段时间，再执行同一份清单，已完成的会跳过。
 - 改错了：`dou undo <batch>` 预览，加 `--apply` 恢复。
