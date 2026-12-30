@@ -6,54 +6,90 @@ use std::path::{Path, PathBuf};
 pub struct Key {
     pub name: &'static str,
     pub default: &'static str,
-    /// 空表示取值为非负整数。
-    pub allowed: &'static [&'static str],
+    pub kind: Kind,
     pub help: &'static str,
 }
 
-const WRITE: &[&str] = &["deny", "preview", "apply"];
+pub enum Kind {
+    OneOf(&'static [&'static str]),
+    Integer,
+    Directory,
+}
+
+impl Kind {
+    fn accepts(&self, value: &str) -> bool {
+        match self {
+            Kind::OneOf(options) => options.contains(&value),
+            Kind::Integer => value.parse::<u32>().is_ok(),
+            // 相对路径会随运行位置变化，清单又会散落各处。
+            Kind::Directory => Path::new(value).is_absolute(),
+        }
+    }
+
+    pub fn describe(&self) -> String {
+        match self {
+            Kind::OneOf(options) => options.join(" / "),
+            Kind::Integer => "非负整数".into(),
+            Kind::Directory => "目录的绝对路径".into(),
+        }
+    }
+}
+
+const WRITE: Kind = Kind::OneOf(&["deny", "preview", "apply"]);
 
 pub const KEYS: &[Key] = &[
     Key {
         name: "write_single",
         default: "preview",
-        allowed: WRITE,
+        kind: WRITE,
         help: "单本修改（dou set）：deny 禁止写入，preview 只预览、加 --apply 才写入，apply 直接写入",
     },
     Key {
         name: "write_batch",
         default: "preview",
-        allowed: WRITE,
+        kind: WRITE,
         help: "批量修改和撤销（dou plan run、dou undo），取值含义同上",
     },
     Key {
         name: "write_delete",
         default: "preview",
-        allowed: WRITE,
+        kind: WRITE,
         help: "删除记录（dou delete），取值含义同上",
     },
     Key {
         name: "broadcast",
         default: "false",
-        allowed: &["true", "false"],
+        kind: Kind::OneOf(&["true", "false"]),
         help: "修改记录时是否同时发豆瓣广播",
     },
     Key {
         name: "on_date_change",
         default: "ask",
-        allowed: &["ask", "accept", "comment"],
+        kind: Kind::OneOf(&["ask", "accept", "comment"]),
         help: "改状态会把豆瓣的标记日期改成当天：ask 停下询问，accept 接受新日期，comment 把原日期附在短评末尾",
     },
     Key {
         name: "comment_on_status_change",
         default: "separate",
-        allowed: &["separate", "keep"],
+        kind: Kind::OneOf(&["separate", "keep"]),
         help: "改状态且没有填写新短评时：separate 新状态的短评为空，旧短评留在标记历史里；keep 把旧短评带到新状态",
+    },
+    Key {
+        name: "plan_dir",
+        default: "",
+        kind: Kind::Directory,
+        help: "修改清单的默认保存目录；没有设置时用数据目录下的 plans",
+    },
+    Key {
+        name: "auto_update",
+        default: "on",
+        kind: Kind::OneOf(&["on", "notify", "off"]),
+        help: "每天检查一次新版本：on 自动安装，notify 只提示，off 不检查。只对从 GitHub 下载的正式版有效",
     },
     Key {
         name: "request_interval_ms",
         default: "1000",
-        allowed: &[],
+        kind: Kind::Integer,
         help: "两次豆瓣请求之间的最短间隔（毫秒）",
     },
 ];
@@ -157,16 +193,11 @@ fn find(name: &str) -> Result<&'static Key> {
 
 fn validate(name: &str, value: &str) -> Result<()> {
     let key = find(name)?;
-    let ok = match key.allowed {
-        [] => value.parse::<u32>().is_ok(),
-        allowed => allowed.contains(&value),
-    };
-    if ok {
+    if key.kind.accepts(value) {
         return Ok(());
     }
-    let expected = match key.allowed {
-        [] => "非负整数".to_string(),
-        allowed => allowed.join("、"),
-    };
-    invalid(format!("配置项 {name} 不能是“{value}”，可用：{expected}"))
+    invalid(format!(
+        "配置项 {name} 不能是“{value}”，可用：{}",
+        key.kind.describe()
+    ))
 }

@@ -28,6 +28,14 @@ impl Paths {
         }
     }
 
+    pub fn update_state(&self) -> PathBuf {
+        self.data.join("update.json")
+    }
+
+    pub fn default_plan_dir(&self) -> PathBuf {
+        self.data.join("plans")
+    }
+
     /// 每个豆瓣账号一个数据库，避免切换账号后记录混在一起。
     pub fn database(&self, user_id: &str) -> PathBuf {
         self.data.join(format!("{user_id}.db"))

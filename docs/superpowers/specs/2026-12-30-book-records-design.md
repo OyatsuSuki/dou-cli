@@ -10,9 +10,9 @@
 
 1. `dou login`：豆瓣 App 扫码。备用：`dou login --cookie` 从标准输入读取。不读取浏览器数据。
 2. `dou sync`：把全部图书记录拉到本地 SQLite。三种状态全部取完才更新“已在豆瓣移除”的标记，不删除本地旧数据。
-3. `dou plan export -o books.csv --status wish`：导出修改清单。
+3. `dou plan export --status wish`：导出 Excel 修改清单，默认存到 `plan_dir`；`-o x.csv` 导出 CSV。
 4. 人或 agent 填写 `new_*` 列。
-5. `dou plan run books.csv`：预览；加 `--apply` 写入。
+5. `dou plan run <文件>`：预览；加 `--apply` 写入。
 
 ## 修改清单
 
@@ -64,3 +64,9 @@
 标准输出始终是一个 JSON 对象：`{"ok":true,"data":…,"notices":[…]}` 或 `{"ok":false,"error":{"code","message"}}`。`--table` 供人阅读。进度和二维码走标准错误。
 
 退出码：0 成功，1 一般错误，2 参数错误，3 需要登录，4 被限流或要求验证，5 批次未全部完成，6 需要用户决定或被配置禁止。
+
+## 发布和更新
+
+`main` 上的版本号还没有发布过时，CI 在测试通过后为五个平台编译单文件程序，连同 `SHA256SUMS` 发布到 GitHub Releases。发布版编译时带有 `DOU_RELEASE`，只有它们会自动更新，以免替换掉开发者自己编译的程序。
+
+命令执行完后，距上次检查超过一天就启动一个后台进程：从 `releases/latest` 的跳转地址得到版本号，下载并核对校验值，试运行新程序，再用改名的方式替换自己。结果写入 `update.json`，由下一次命令显示在 `notices` 里。校验文件与程序来自同一个发布页，所以它防的是下载损坏，不能防仓库本身被入侵。

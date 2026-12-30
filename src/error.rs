@@ -20,6 +20,8 @@ pub enum Error {
     DateDecision(String),
     #[error("{0}")]
     Denied(String),
+    #[error("更新失败：{0}")]
+    Update(String),
     #[error("文件错误：{0}")]
     Io(#[from] std::io::Error),
     #[error("本地数据库错误：{0}")]
@@ -41,6 +43,7 @@ impl Error {
             Error::Parse(_) => "unexpected_response",
             Error::DateDecision(_) => "date_decision_required",
             Error::Denied(_) => "write_denied",
+            Error::Update(_) => "update_failed",
             Error::Io(_) | Error::Db(_) | Error::Csv(_) | Error::Json(_) => "local_data",
         }
     }

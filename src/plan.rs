@@ -1,7 +1,12 @@
 use crate::apply::{Change, Target};
 use crate::error::{Error, Result, invalid};
 use crate::model::{Patch, Record, Status, WorkKind, parse_read_date, parse_tags};
+use calamine::{Data, DataType, Reader};
+use rust_xlsxwriter::{
+    ConditionalFormatFormula, DataValidation, Format, FormatAlign, Workbook, XlsxError,
+};
 use std::collections::{HashMap, HashSet};
+use std::path::Path;
 
 const CURRENT: [&str; 11] = [
     "id",
@@ -22,6 +27,25 @@ const EDITABLE: [&str; 5] = [
     "new_comment",
     "new_tags",
     "read_date",
+];
+/// Excel 清单的列：内部名称、表头、宽度。可改列紧跟在书的基本信息后面，方便填写。
+const SHEET: [(&str, &str, f64); 16] = [
+    ("title", "书名", 38.0),
+    ("authors", "作者", 20.0),
+    ("press", "出版社", 18.0),
+    ("marked_at", "标记日期", 12.0),
+    ("new_status", "新状态", 10.0),
+    ("new_rating", "新评分", 8.0),
+    ("new_comment", "新短评", 32.0),
+    ("new_tags", "新标签", 18.0),
+    ("read_date", "读过日期", 12.0),
+    ("status", "现状态", 8.0),
+    ("rating", "现评分", 8.0),
+    ("comment", "现短评", 28.0),
+    ("tags", "现标签", 16.0),
+    ("pubdate", "出版时间", 12.0),
+    ("id", "ID", 11.0),
+    ("rev", "版本标记", 20.0),
 ];
 /// 填在可改列里表示清空。
 const CLEAR: &str = "-";
@@ -72,26 +96,176 @@ fn finish(csv: csv::Writer<Vec<u8>>) -> Result<String> {
     Ok(format!("\u{feff}{}", String::from_utf8_lossy(&bytes)))
 }
 
-/// 读取修改清单。没有填写任何可改列的行会被忽略。
-/// 任何一行有错就整体拒绝，避免只执行一半用户没检查过的清单。
-pub fn read_plan(text: &str) -> Result<Vec<Change>> {
+/// Excel 清单：状态和评分用下拉框，选好状态后整行变色。
+/// 颜色由状态文字决定，执行时只读文字。
+pub fn write_plan_xlsx(records: &[Record]) -> Result<Vec<u8>> {
+    build_sheet(records).map_err(|e| Error::Io(std::io::Error::other(e)))
+}
+
+fn build_sheet(records: &[Record]) -> std::result::Result<Vec<u8>, XlsxError> {
+    let mut book = Workbook::new();
+    let sheet = book.add_worksheet().set_name("修改清单")?;
+    // 文本格式防止表格软件把日期和 ID 改写成别的样子。
+    let text = Format::new()
+        .set_num_format("@")
+        .set_align(FormatAlign::Top);
+    let wrap = text.clone().set_text_wrap();
+    let head = Format::new().set_bold().set_background_color("E8E4DA");
+    let head_editable = Format::new().set_bold().set_background_color("F6D98B");
+    let column = |name: &str| SHEET.iter().position(|c| c.0 == name).unwrap_or(0) as u16;
+
+    for (i, (name, label, width)) in SHEET.iter().enumerate() {
+        let i = i as u16;
+        let editable = EDITABLE.contains(name);
+        sheet.set_column_width(i, *width)?;
+        sheet.set_column_format(i, &text)?;
+        sheet.write_string_with_format(
+            0,
+            i,
+            *label,
+            if editable { &head_editable } else { &head },
+        )?;
+    }
+    for (row, record) in records.iter().enumerate() {
+        let row = row as u32 + 1;
+        let mut values = current_columns(record);
+        values.push(record.state.rev());
+        for (name, value) in CURRENT.iter().zip(values) {
+            let value = if *name == "marked_at" {
+                value.chars().take(10).collect()
+            } else {
+                value
+            };
+            sheet.write_string_with_format(row, column(name), value, &wrap)?;
+        }
+        for name in EDITABLE {
+            sheet.write_blank(row, column(name), &wrap)?;
+        }
+    }
+
+    let last = (records.len() as u32).max(1);
+    let choices = |list: &[&str], message: &str| {
+        DataValidation::new()
+            .allow_list_strings(list)?
+            .set_error_title("无法识别")?
+            .set_error_message(message)
+    };
+    let status = column("new_status");
+    let labels = Status::ALL.map(Status::label);
+    sheet.add_data_validation(
+        1,
+        status,
+        last,
+        status,
+        &choices(&labels, "请从下拉框里选择")?,
+    )?;
+    let rating = column("new_rating");
+    let ratings = choices(
+        &["1", "2", "3", "4", "5", CLEAR],
+        "请填 1 到 5，或用 - 清空",
+    )?;
+    sheet.add_data_validation(1, rating, last, rating, &ratings)?;
+
+    let letter = char::from(b'A' + status as u8);
+    for (status, color) in [
+        (Status::Done, "CFE8CF"),
+        (Status::Doing, "CFE0F5"),
+        (Status::Wish, "F5EBCB"),
+    ] {
+        let rule = ConditionalFormatFormula::new()
+            .set_rule(format!("=${letter}2=\"{}\"", status.label()).as_str())
+            .set_format(Format::new().set_background_color(color));
+        sheet.add_conditional_format(1, 0, last, SHEET.len() as u16 - 1, &rule)?;
+    }
+    sheet.set_freeze_panes(1, 1)?;
+    sheet.autofilter(0, 0, last, SHEET.len() as u16 - 1)?;
+    sheet.set_column_hidden(column("rev"))?;
+    book.save_to_buffer()
+}
+
+/// 按扩展名读取 CSV 或 Excel 清单。
+pub fn read_plan_file(file: &Path) -> Result<Vec<Change>> {
+    let cannot_read = |e: String| Error::Invalid(format!("无法读取清单 {}：{e}", file.display()));
+    let extension = file
+        .extension()
+        .and_then(|e| e.to_str())
+        .unwrap_or_default()
+        .to_lowercase();
+    let changes = if matches!(extension.as_str(), "xlsx" | "xlsm" | "xls" | "ods") {
+        let mut book =
+            calamine::open_workbook_auto(file).map_err(|e| cannot_read(e.to_string()))?;
+        let range = book
+            .worksheet_range_at(0)
+            .ok_or_else(|| cannot_read("没有工作表".into()))?
+            .map_err(|e| cannot_read(e.to_string()))?;
+        let mut rows = range
+            .rows()
+            .map(|row| row.iter().map(cell_text).collect::<Vec<_>>());
+        let header = rows.next().unwrap_or_default();
+        read_rows(
+            &header,
+            rows.enumerate().map(|(i, row)| (i as u64 + 2, row)),
+        )?
+    } else {
+        let bytes = std::fs::read(file).map_err(|e| cannot_read(e.to_string()))?;
+        let Ok(text) = String::from_utf8(bytes) else {
+            return invalid("清单不是 UTF-8 编码，请在表格软件里另存为“CSV UTF-8”或 .xlsx");
+        };
+        read_plan_csv(&text)?
+    };
+    if changes.is_empty() {
+        return invalid(
+            "清单里没有填写任何改动。请在“新状态”（new_status）等列里填写文字；单元格颜色不会被读取，存成 CSV 时颜色还会丢失",
+        );
+    }
+    Ok(changes)
+}
+
+fn cell_text(cell: &Data) -> String {
+    match cell {
+        Data::DateTime(_) | Data::DateTimeIso(_) => {
+            cell.as_date().map(|d| d.to_string()).unwrap_or_default()
+        }
+        other => other.to_string().trim().to_string(),
+    }
+}
+
+fn read_plan_csv(text: &str) -> Result<Vec<Change>> {
     let mut csv = csv::ReaderBuilder::new()
         .flexible(true)
         .trim(csv::Trim::All)
         .from_reader(text.trim_start_matches('\u{feff}').as_bytes());
-    let columns: HashMap<String, usize> = csv
-        .headers()?
+    let header: Vec<String> = csv.headers()?.iter().map(str::to_string).collect();
+    let mut rows = Vec::new();
+    for row in csv.records() {
+        let row = row?;
+        let line = row.position().map_or(0, |p| p.line());
+        rows.push((line, row.iter().map(str::to_string).collect()));
+    }
+    read_rows(&header, rows.into_iter())
+}
+
+/// 没有填写任何可改列的行会被忽略。
+/// 任何一行有错就整体拒绝，避免只执行一半用户没检查过的清单。
+fn read_rows(
+    header: &[String],
+    rows: impl Iterator<Item = (u64, Vec<String>)>,
+) -> Result<Vec<Change>> {
+    // 表头可以是内部名称，也可以是 Excel 清单里的中文。
+    let columns: HashMap<&str, usize> = header
         .iter()
         .enumerate()
-        .map(|(i, name)| (name.to_string(), i))
+        .map(|(i, name)| {
+            let known = SHEET.iter().find(|(_, label, _)| label == name);
+            (known.map_or(name.as_str(), |c| c.0), i)
+        })
         .collect();
     if !columns.contains_key("id") {
         return invalid("清单缺少 id 列");
     }
-    if let Some(unknown) = columns
-        .keys()
-        .find(|name| name.starts_with("new_") && !EDITABLE.contains(&name.as_str()))
-    {
+    if let Some(unknown) = columns.keys().find(|name| {
+        (name.starts_with("new_") || name.starts_with('新')) && !EDITABLE.contains(name)
+    }) {
         return invalid(format!(
             "无法识别列“{unknown}”，可填写的列：{}",
             EDITABLE.join("、")
@@ -101,14 +275,12 @@ pub fn read_plan(text: &str) -> Result<Vec<Change>> {
     let mut changes = Vec::new();
     let mut errors = Vec::new();
     let mut seen = HashSet::new();
-    for row in csv.records() {
-        let row = row?;
-        let line = row.position().map_or(0, |p| p.line());
+    for (line, row) in rows {
         let cell = |name: &str| {
             columns
                 .get(name)
                 .and_then(|i| row.get(*i))
-                .unwrap_or_default()
+                .map_or("", String::as_str)
         };
         match read_row(&cell) {
             Ok(None) => {}

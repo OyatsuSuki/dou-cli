@@ -1,3 +1,5 @@
 /target
 .env
 .superpowers/
+# 个人的修改清单
+/plans/

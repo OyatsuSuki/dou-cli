@@ -5,6 +5,8 @@ on:
   pull_request:
 permissions:
   contents: read
+env:
+  CARGO_TERM_COLOR: always
 jobs:
   test:
     strategy:
@@ -21,3 +23,101 @@ jobs:
       - uses: actions/checkout@v7
       - run: cargo fmt --check
       - run: cargo clippy --locked --all-targets -- -D warnings
+
+  # 以下只在 main 上运行：Cargo.toml 的版本号还没有发布过时，自动发布。
+  version:
+    if: github.event_name == 'push'
+    needs: [test, lint]
+    runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.read.outputs.version }}
+      release: ${{ steps.read.outputs.release }}
+    steps:
+      - uses: actions/checkout@v7
+      - id: read
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          version=$(cargo metadata --no-deps --format-version 1 | jq -r '.packages[0].version')
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+          published=$(gh api "repos/$GITHUB_REPOSITORY/releases" --paginate --jq '.[].tag_name')
+          if grep -qx "v$version" <<< "$published"; then
+            echo "release=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "release=true" >> "$GITHUB_OUTPUT"
+          fi
+  build:
+    needs: version
+    if: needs.version.outputs.release == 'true'
+    strategy:
+      matrix:
+        # 文件名里的系统和架构要与 src/update.rs 的 asset_name 一致。
+        include:
+          - { os: ubuntu-latest, target: x86_64-unknown-linux-musl, asset: dou-linux-x86_64 }
+          - { os: ubuntu-24.04-arm, target: aarch64-unknown-linux-musl, asset: dou-linux-aarch64 }
+          - { os: macos-latest, target: aarch64-apple-darwin, asset: dou-macos-aarch64 }
+          - { os: macos-latest, target: x86_64-apple-darwin, asset: dou-macos-x86_64 }
+          - { os: windows-latest, target: x86_64-pc-windows-msvc, asset: dou-windows-x86_64.exe }
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v7
+      - if: runner.os == 'Linux'
+        run: sudo apt-get update && sudo apt-get install -y musl-tools
+      - run: rustup target add ${{ matrix.target }}
+      - run: cargo build --release --locked --target ${{ matrix.target }}
+        env:
+          DOU_RELEASE: "1"
+          RUSTFLAGS: ${{ runner.os == 'Windows' && '-C target-feature=+crt-static' || '' }}
+      - shell: bash
+        run: |
+          built=target/${{ matrix.target }}/release/dou
+          [ -f "$built" ] || built="$built.exe"
+          mkdir dist && cp "$built" "dist/${{ matrix.asset }}"
+          "dist/${{ matrix.asset }}" --version
+      - uses: actions/upload-artifact@v7
+        with:
+          name: ${{ matrix.asset }}
+          path: dist/${{ matrix.asset }}
+          if-no-files-found: error
+  publish:
+    needs: [version, build]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          path: dist
+          merge-multiple: true
+      - working-directory: dist
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ needs.version.outputs.version }}
+        run: |
+          sha256sum dou-* > SHA256SUMS
+          gh release create "v$VERSION" --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" \
+            --title "dou $VERSION" --generate-notes dou-* SHA256SUMS
+  # 用上一个正式版实际更新一次，确认使用者能收到这个版本。
+  verify-update:
+    needs: [version, publish]
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { os: ubuntu-latest, asset: dou-linux-x86_64 }
+          - { os: macos-latest, asset: dou-macos-aarch64 }
+          - { os: windows-latest, asset: dou-windows-x86_64.exe }
+    runs-on: ${{ matrix.os }}
+    steps:
+      - shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ needs.version.outputs.version }}
+          ASSET: ${{ matrix.asset }}
+        run: |
+          previous=$(gh api "repos/$GITHUB_REPOSITORY/releases" --jq '.[].tag_name' | grep -vx "v$VERSION" | head -1 || true)
+          if [ -z "$previous" ]; then echo "没有更早的版本"; exit 0; fi
+          gh release download "$previous" --repo "$GITHUB_REPOSITORY" --pattern "$ASSET"
+          chmod +x "$ASSET"
+          "./$ASSET" update
+          [ "$("./$ASSET" --version)" = "dou $VERSION" ]

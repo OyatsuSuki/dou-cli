@@ -4,6 +4,7 @@ version = "0.1.0"
 edition = "2024"
 rust-version = "1.89"
 description = "豆瓣个人记录命令行工具，默认输出 JSON 供 AI agent 使用"
+repository = "https://github.com/OyatsuSuki/dou-cli"
 license = "MIT"
 readme = "README.md"
 
@@ -12,6 +13,7 @@ name = "dou"
 path = "src/main.rs"
 
 [dependencies]
+calamine = { version = "0.41.0", features = ["chrono"] }
 chrono = { version = "0.4.46", default-features = false, features = ["clock", "std"] }
 clap = { version = "4.6.10", features = ["derive"] }
 comfy-table = "8.0.1"
@@ -19,8 +21,10 @@ csv = "1.4.0"
 directories = "6.0.0"
 qrcode = { version = "0.15.0", default-features = false }
 rusqlite = { version = "0.44.0", features = ["bundled"] }
+rust_xlsxwriter = "0.107.0"
 serde = { version = "1.0.230", features = ["derive"] }
 serde_json = "1.0.157"
+sha2 = "0.11.3"
 thiserror = "2.0.27"
 toml = "1.2.3"
 ureq = { version = "3.6.1", features = ["json", "gzip"] }

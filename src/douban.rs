@@ -11,6 +11,13 @@ const DESKTOP_UA: &str = "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KH
 pub const PAGE_SIZE: usize = 50;
 const WEB_PAGE_SIZE: usize = 15;
 
+/// 测试时把所有请求改发到本机；其他地址一律忽略，以免把登录信息发出去。
+pub fn test_server() -> Option<String> {
+    std::env::var("DOU_TEST_SERVER")
+        .ok()
+        .filter(|url| url.starts_with("http://127.0.0.1:"))
+}
+
 struct Hosts {
     mobile: String,
     accounts: String,
@@ -19,11 +26,8 @@ struct Hosts {
 }
 
 impl Hosts {
-    /// 测试时可改为本机地址；其他地址一律忽略，以免把登录信息发出去。
     fn from_env() -> Self {
-        let test = std::env::var("DOU_TEST_SERVER")
-            .ok()
-            .filter(|url| url.starts_with("http://127.0.0.1:"));
+        let test = test_server();
         let host = |name: &str| test.clone().unwrap_or(format!("https://{name}.douban.com"));
         Self {
             mobile: host("m"),

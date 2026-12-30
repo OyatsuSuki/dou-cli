@@ -203,7 +203,7 @@ pub fn parse_tags(text: &str) -> Vec<String> {
 pub fn parse_read_date(text: &str) -> Result<String> {
     let bad = || {
         invalid(format!(
-            "无法识别日期“{text}”，请用 2019、2019-05 或 2019-05-03"
+            "无法识别日期“{text}”，请用 2019、2019-05 或 2019-05-03；表格软件可能改写了日期，可把这一列设为文本格式"
         ))
     };
     let parts: Vec<&str> = text.trim().split(['-', '/']).collect();

@@ -10,6 +10,7 @@ use dou_cli::paths::Paths;
 use dou_cli::plan;
 use dou_cli::session::Session;
 use dou_cli::store::{Filter, Store};
+use dou_cli::update::{self, Updater};
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
 use std::io::Read;
@@ -111,24 +112,34 @@ enum Command {
     /// 查看或修改配置
     #[command(subcommand)]
     Config(ConfigCommand),
+    /// 把 dou 更新到 GitHub 上的最新正式版
+    Update {
+        /// 只检查有没有新版本
+        #[arg(long)]
+        check: bool,
+        #[arg(long, hide = true)]
+        background: bool,
+    },
     /// 诊断：查看豆瓣对一本书返回的原始记录和标记表单字段，不会修改
     Inspect { id: String },
 }
 
 #[derive(Subcommand)]
 enum PlanCommand {
-    /// 从本地记录导出 CSV 修改清单
+    /// 从本地记录导出修改清单（.xlsx 或 .csv）
     Export {
         #[command(flatten)]
         filter: FilterArgs,
+        /// 保存位置；省略时存到 plan_dir 目录，按时间命名
         #[arg(short, long)]
-        output: PathBuf,
+        output: Option<PathBuf>,
         /// 覆盖已有文件
         #[arg(long)]
         force: bool,
     },
     /// 预览或执行修改清单
     Run {
+        /// 清单路径；只写文件名时，也会到 plan_dir 目录里找
         file: PathBuf,
         #[command(flatten)]
         write: WriteArgs,
@@ -285,6 +296,20 @@ fn run(command: Command) -> Result<Output> {
     let paths = Paths::from_env()?;
     let config = Config::load(&paths.config)?;
     let mut app = App { paths, config };
+    let updating = matches!(command, Command::Update { .. });
+    let mut result = dispatch(&mut app, command);
+    if updating {
+        return result;
+    }
+    if let Ok(out) = &mut result {
+        out.notices.extend(update::take_notice(&app.paths));
+    }
+    // 更新只是附带的事，失败不影响命令本身的结果。
+    let _ = update::start_background_check(&app.paths, &app.config);
+    result
+}
+
+fn dispatch(app: &mut App, command: Command) -> Result<Output> {
     match command {
         Command::Login { cookie, timeout } => app.login(cookie, timeout),
         Command::Logout => app.logout(),
@@ -316,7 +341,7 @@ fn run(command: Command) -> Result<Output> {
                 Some("csv") => plan::write_backup_csv(&records)?,
                 _ => return invalid("输出文件要以 .json 或 .csv 结尾"),
             };
-            write_file(&output, &text, force)?;
+            write_file(&output, text.as_bytes(), force)?;
             Ok(json!({"file": absolute(&output), "records": records.len()}).into())
         }
         Command::Plan(PlanCommand::Export {
@@ -325,7 +350,23 @@ fn run(command: Command) -> Result<Output> {
             force,
         }) => {
             let records = app.select(&filter)?;
-            write_file(&output, &plan::write_plan(&records)?, force)?;
+            let output = match output {
+                Some(path) => path,
+                None => {
+                    let dir = app.plan_dir()?;
+                    std::fs::create_dir_all(&dir)?;
+                    let scope = filter.status.as_deref().map(Status::parse).transpose()?;
+                    let time = chrono::Local::now().format("%Y%m%d-%H%M%S");
+                    let scope = scope.map_or("all", Status::as_str);
+                    dir.join(format!("{scope}-{time}.xlsx"))
+                }
+            };
+            let content = match output.extension().and_then(|e| e.to_str()) {
+                Some("xlsx") => plan::write_plan_xlsx(&records)?,
+                Some("csv") => plan::write_plan(&records)?.into_bytes(),
+                _ => return invalid("清单文件要以 .xlsx 或 .csv 结尾"),
+            };
+            write_file(&output, &content, force)?;
             Ok(json!({"file": absolute(&output), "records": records.len()}).into())
         }
         Command::Plan(PlanCommand::Run {
@@ -359,6 +400,7 @@ fn run(command: Command) -> Result<Output> {
             Ok(out)
         }
         Command::Config(command) => app.configure(command),
+        Command::Update { check, background } => app.update(check, background),
         Command::Inspect { id } => {
             plan::check_id(&id)?;
             let douban = app.douban()?;
@@ -528,13 +570,21 @@ impl App {
         Ok(out)
     }
 
+    fn plan_dir(&self) -> Result<PathBuf> {
+        Ok(match self.config.get("plan_dir")? {
+            "" => self.paths.default_plan_dir(),
+            dir => PathBuf::from(dir),
+        })
+    }
+
     fn run_plan(&self, file: &Path, write: &WriteArgs, effects: &EffectArgs) -> Result<Output> {
-        let text = String::from_utf8(std::fs::read(file)?)
-            .or_else(|_| invalid("清单不是 UTF-8 编码，请在表格软件里另存为“CSV UTF-8”"))?;
-        let mut changes = plan::read_plan(&text)?;
-        if changes.is_empty() {
-            return invalid("清单里没有填写任何改动，请填写 new_status 等列");
-        }
+        let in_plan_dir = self.plan_dir()?.join(file);
+        let file = if !file.exists() && in_plan_dir.exists() {
+            &in_plan_dir
+        } else {
+            file
+        };
+        let mut changes = plan::read_plan_file(file)?;
         let store = self.store()?;
         for change in &mut changes {
             let Some(local) = store.record(KIND, &change.id)? else {
@@ -578,6 +628,26 @@ impl App {
         };
         let effects = self.effects(effects)?;
         self.write_live("write_single", vec![change], write, effects)
+    }
+
+    fn update(&self, check: bool, background: bool) -> Result<Output> {
+        if background {
+            update::run_in_background(&self.paths, &self.config)?;
+            return Ok(json!({}).into());
+        }
+        let updater = Updater::new();
+        let latest = updater.newer_version()?;
+        let install = latest.as_deref().filter(|_| !check);
+        if let Some(version) = install {
+            eprintln!("正在下载 dou {version}…");
+            updater.install(version)?;
+        }
+        Ok(json!({
+            "current": update::VERSION,
+            "newer": latest,
+            "updated": install.is_some(),
+        })
+        .into())
     }
 
     fn undo(&self, batch: &str, write: &WriteArgs) -> Result<Output> {
@@ -702,16 +772,16 @@ impl App {
                 let mut table = new_table(&["配置项", "当前值", "默认值", "可用值", "说明"]);
                 let mut items = Vec::new();
                 for key in KEYS {
-                    let value = self.config.get(key.name)?;
-                    let allowed = if key.allowed.is_empty() {
-                        "整数".into()
-                    } else {
-                        key.allowed.join(" / ")
+                    let plan_dir = self.plan_dir()?.display().to_string();
+                    let value = match key.name {
+                        "plan_dir" => &plan_dir,
+                        name => self.config.get(name)?,
                     };
-                    table.add_row([key.name, value, key.default, &allowed, key.help]);
+                    let accepts = key.kind.describe();
+                    table.add_row([key.name, value, key.default, &accepts, key.help]);
                     items.push(json!({
                         "name": key.name, "value": value, "default": key.default,
-                        "allowed": key.allowed, "help": key.help,
+                        "accepts": accepts, "help": key.help,
                     }));
                 }
                 let mut out: Output = json!({"file": self.paths.config, "settings": items}).into();
@@ -906,7 +976,7 @@ fn account(session: &Session) -> Output {
 }
 
 /// 默认不覆盖：清单里可能有用户还没执行的填写内容。
-fn write_file(path: &Path, text: &str, force: bool) -> Result<()> {
+fn write_file(path: &Path, content: &[u8], force: bool) -> Result<()> {
     use std::io::Write;
     let mut options = std::fs::OpenOptions::new();
     options.write(true);
@@ -921,7 +991,7 @@ fn write_file(path: &Path, text: &str, force: bool) -> Result<()> {
         }
         _ => e.into(),
     })?;
-    file.write_all(text.as_bytes())?;
+    file.write_all(content)?;
     Ok(())
 }
 

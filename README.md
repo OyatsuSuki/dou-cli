@@ -1,95 +1,169 @@
-# dou
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="docs/assets/banner-dark.png">
+    <img src="docs/assets/banner-light.png" width="860" alt="dou：把早就读完的书，从“想读”归到“读过”">
+  </picture>
+</p>
 
-管理自己豆瓣图书记录的命令行工具。主要用途是**批量整理**：把“想读”里早已读完的书改成“读过”，并逐本填写短评、评分和标签。
+<p align="center">
+  <a href="https://github.com/OyatsuSuki/dou-cli/actions/workflows/ci.yml"><img src="https://github.com/OyatsuSuki/dou-cli/actions/workflows/ci.yml/badge.svg" alt="CI"></a>
+  <a href="https://github.com/OyatsuSuki/dou-cli/releases/latest"><img src="https://img.shields.io/github/v/release/OyatsuSuki/dou-cli?label=release&color=2f7a50" alt="最新版本"></a>
+  <img src="https://img.shields.io/badge/platform-Linux%20%7C%20macOS%20%7C%20Windows-3d76b0" alt="支持 Linux、macOS 和 Windows">
+  <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-6b756f" alt="MIT 许可"></a>
+</p>
 
-默认输出 JSON，供 AI agent 调用；加 `--table` 给人看。支持 Linux、macOS 和 Windows。非官方工具。
+豆瓣的“想读”里常常积着几百本书，其中不少早就读完了，只是没有回去改。在网页上要一本一本点开。dou 把它们导出成一张表，你在表里选好哪些读过、哪些在读，顺手填上评分和短评，再一次写回豆瓣。
+
+它也能查询、备份和修改单本记录。命令默认输出 JSON，方便 AI agent 调用；加 `--table` 则显示成表格。目前只处理图书。这不是豆瓣官方的工具。
 
 ## 安装
 
-需要 Rust 1.89 或更新版本：
+从 [Releases](https://github.com/OyatsuSuki/dou-cli/releases/latest) 下载对应系统的程序，放进 `PATH` 里的任一目录即可，不需要其他依赖。
+
+**Linux 和 macOS**
 
 ```bash
-cargo install --path .
+mkdir -p ~/.local/bin
+system=$(uname -s | sed 's/Darwin/macos/; s/Linux/linux/')
+arch=$(uname -m | sed 's/arm64/aarch64/')
+curl -fL "https://github.com/OyatsuSuki/dou-cli/releases/latest/download/dou-$system-$arch" -o ~/.local/bin/dou
+chmod +x ~/.local/bin/dou
 ```
 
-给 agent 用时，把 `skills/dou` 复制或链接到 agent 的 skills 目录，例如 `~/.claude/skills/dou`。
+**Windows**（PowerShell）
 
-## 整理想读清单
+```powershell
+$dir = "$env:LOCALAPPDATA\Programs\dou"
+mkdir -Force $dir | Out-Null
+curl.exe -fL https://github.com/OyatsuSuki/dou-cli/releases/latest/download/dou-windows-x86_64.exe -o "$dir\dou.exe"
+[Environment]::SetEnvironmentVariable("Path", [Environment]::GetEnvironmentVariable("Path", "User") + ";$dir", "User")
+```
+
+装好后重新打开终端，运行 `dou --version` 确认。也可以用 Rust 1.89 或更新版本自行编译：`cargo install --git https://github.com/OyatsuSuki/dou-cli`。
+
+## 整理“想读”
+
+**1. 登录并同步。** 终端里会显示二维码，用豆瓣 App 扫码。
 
 ```bash
-dou login                                        # 用豆瓣 App 扫码
-dou sync                                         # 拉取全部图书记录
-dou plan export --status 想读 -o books.csv       # 导出修改清单
-# 编辑 books.csv
-dou plan run books.csv --table                   # 预览
-dou plan run books.csv --apply                   # 写入豆瓣
+dou login
+dou sync
 ```
 
-清单里只需要填写这几列，留空表示不改：
+**2. 导出清单。** 命令会输出文件的位置，默认统一存放在一个目录里。
 
-| 列 | 填写内容 |
-|---|---|
-| `new_status` | `想读`、`在读`、`读过`，或 `wish`、`doing`、`done` |
-| `new_rating` | 1 到 5，`-` 清空 |
-| `new_comment` | 短评，最多 350 字，`-` 清空 |
-| `new_tags` | 空格或逗号分隔，**替换**原有标签，`-` 清空 |
-| `read_date` | 读完日期，如 `2019`、`2019-05`、`2019-05-03`；目前只存本地 |
+```bash
+dou plan export --status 想读
+```
 
-中途被限流或断网时，重新执行同一份清单即可，已完成的行会跳过。导出后在别处改过的记录会报冲突，不会被覆盖。
+**3. 填表。** 用 Excel、WPS、LibreOffice 或 OnlyOffice 打开，在黄色表头的列里填写，留空表示不改。选好状态后整行会变色：绿色是读过，蓝色是在读。
 
-### 标记日期
+<p align="center"><img src="docs/assets/plan.png" width="860" alt="清单示意：在“新状态”列用下拉框选择，读过的行变绿，在读的行变蓝"></p>
 
-改变状态后，豆瓣会把标记日期改成当天，不能指定；原来的状态和日期保留在豆瓣 App 的标记历史里。首次执行会停下，请你选择：
+颜色跟着文字走。只手动涂色而不填“新状态”，dou 读不到。
 
-- `accept`：接受新日期。原日期也可以用 `dou history` 查看。
-- `comment`：另外把原日期附在短评末尾，例如“（想读于 2015-06-07）”。
+**4. 预览，再写入。** 只写文件名也可以，dou 会到清单目录里找。
 
-加 `--on-date-change accept` 只对本次生效；`dou config set on_date_change accept` 长期生效。
+```bash
+dou plan run wish-20261230-140000.xlsx --table     # 只预览
+dou plan run wish-20261230-140000.xlsx --apply     # 写入豆瓣
+```
 
-### 短评
+<p align="center"><img src="docs/assets/preview.png" width="560" alt="预览结果：逐本列出状态、评分、短评和标签的变化"></p>
 
-标记历史里每个状态各有自己的短评。改状态时没填 `new_comment`，新状态的短评就为空，旧短评留在原来的状态下。想把旧短评带过去，加 `--keep-comment`，或把 `comment_on_status_change` 设为 `keep`。
+中途断网或被豆瓣限流时，过一会儿重新执行同一份清单，已完成的会跳过。导出之后又在别处改过的书会报告冲突，不会被覆盖。写错了可以用 `dou undo <批次号>` 撤销。
+
+### 可以填写的列
+
+| Excel 表头 | CSV 列名 | 填写内容 |
+|---|---|---|
+| 新状态 | `new_status` | `想读`、`在读`、`读过` |
+| 新评分 | `new_rating` | 1 到 5，`-` 清空 |
+| 新短评 | `new_comment` | 最多 350 字，`-` 清空 |
+| 新标签 | `new_tags` | 用空格或逗号分隔，会替换原有标签，`-` 清空 |
+| 读过日期 | `read_date` | `2019`、`2019-05` 或 `2019-05-03`，只保存在本机 |
+
+想要 CSV 时用 `-o 文件名.csv` 导出。
+
+## 写入之前值得知道的事
+
+**标记日期会变成当天。** 豆瓣不允许指定日期，但原来的状态和日期会保留在豆瓣 App 的标记历史里。第一次执行时 dou 会停下来让你选择：`accept` 接受新日期；`comment` 另外把原日期附在短评末尾，例如“（想读于 2015-06-07）”。用 `--on-date-change accept` 只对本次生效，用 `dou config set on_date_change accept` 长期生效。
+
+**旧短评不会带到新状态。** 标记历史里每个状态各有自己的短评，所以改状态时如果没填新短评，新状态的短评就是空的。想沿用旧短评，加 `--keep-comment`。
+
+**默认不发广播。** 需要时加 `--broadcast`。
 
 ## 其他命令
 
 ```bash
-dou list --untagged --marked-before 2016-01-01   # 查本地记录
-dou tags                                         # 标签库和使用次数
+dou list --untagged --marked-before 2016-01-01     # 筛选本地记录
+dou tags                                           # 标签和使用次数
 dou set 2567698 --status 读过 --rating 5 --comment "短评"
 dou delete 2567698
-dou history                                      # 写入历史和批次号
+dou history                                        # 写入历史和批次号
 dou undo <批次号>
-dou export -o backup.json                        # 备份，也支持 .csv
-dou inspect 2567698                              # 查看豆瓣返回的原始记录
+dou export -o backup.json                          # 备份，也支持 .csv
 ```
 
-`set`、`delete`、`undo` 和 `plan run` 默认只预览，加 `--apply` 才写入。撤销不保证恢复豆瓣上的标记日期。
+会修改豆瓣的命令都默认只预览，加 `--apply` 才写入。
+
+## 交给 AI agent
+
+把 [`skills/dou`](skills/dou) 复制到 agent 的 skills 目录，例如 `~/.claude/skills/dou`，然后直接说“把我想读里 2015 年以前的书列出来，我告诉你哪些读过”。哪些书读过只有你知道，agent 负责填表、预览，等你同意后再写入。
+
+不希望 agent 执行某类写入时，可以把对应的配置设为 `deny`，例如 `dou config set write_delete deny`。这只能防止误操作，因为能运行 `dou config set` 的程序也能把它改回来。
+
+<details>
+<summary>退出码</summary>
+
+| 退出码 | 含义 |
+|---|---|
+| 0 | 成功 |
+| 1 | 一般错误 |
+| 2 | 参数或清单有误 |
+| 3 | 需要登录 |
+| 4 | 被限流或要求验证 |
+| 5 | 批次没有全部完成 |
+| 6 | 需要用户决定，或被配置禁止 |
+
+</details>
+
+## 自动更新
+
+从 Releases 下载的程序每天在后台检查一次新版本，自动下载并替换自己，下次运行时会告诉你。更新不会拖慢正在执行的命令；下载的文件要通过 SHA-256 校验，并且能在本机运行，才会换上。
+
+```bash
+dou update                             # 立即更新
+dou update --check                     # 只看有没有新版本
+dou config set auto_update notify      # 只提示，不自动安装
+dou config set auto_update off         # 不检查
+```
+
+自己编译的程序不会自动更新。
 
 ## 配置
 
-`dou config list` 查看，`dou config set <名称> <值>` 修改。
+`dou config list` 查看全部配置，`dou config set <名称> <值>` 修改。
 
-| 名称 | 默认 | 说明 |
+| 名称 | 默认值 | 说明 |
 |---|---|---|
-| `write_single` | `preview` | `dou set`：`deny` 禁止，`preview` 默认预览，`apply` 直接写入 |
-| `write_batch` | `preview` | `dou plan run` 和 `dou undo` |
-| `write_delete` | `preview` | `dou delete` |
-| `broadcast` | `false` | 修改时是否发广播；单次可用 `--broadcast`、`--no-broadcast` |
-| `on_date_change` | `ask` | 见“标记日期” |
-| `comment_on_status_change` | `separate` | 见“短评” |
-| `request_interval_ms` | `1000` | 两次请求的最短间隔 |
+| `write_single` | `preview` | `dou set`：`deny` 禁止写入，`preview` 默认只预览，`apply` 直接写入 |
+| `write_batch` | `preview` | `dou plan run` 和 `dou undo`，取值同上 |
+| `write_delete` | `preview` | `dou delete`，取值同上 |
+| `broadcast` | `false` | 修改时是否发广播 |
+| `on_date_change` | `ask` | 标记日期会改变时：`ask` 停下询问，`accept` 接受，`comment` 附在短评末尾 |
+| `comment_on_status_change` | `separate` | 改状态时旧短评：`separate` 留在旧状态，`keep` 沿用 |
+| `plan_dir` | 数据目录下的 `plans` | 清单默认存放的目录 |
+| `auto_update` | `on` | `on` 自动更新，`notify` 只提示，`off` 不检查 |
+| `request_interval_ms` | `1000` | 两次请求的最短间隔，单位毫秒 |
 
-`deny` 防的是 agent 误操作；能运行 `dou config set` 的程序也能改掉它。
+## 数据和隐私
 
-## 数据位置
+记录保存在本机的 SQLite 数据库里。dou 只与豆瓣通信，另外会访问 GitHub 检查更新，不向其他地方发送数据。它不读取浏览器里的 Cookie；无法扫码时可以用 `dou login --cookie` 自己粘贴。
 
-Linux 上配置和登录信息在 `~/.config/dou/`，数据库在 `~/.local/share/dou/`；其他系统使用各自的标准目录。设置 `DOU_HOME` 可以集中到一个目录。登录信息以明文保存，文件权限为仅本人可读。
+Linux 上，配置和登录信息在 `~/.config/dou/`，数据库和清单在 `~/.local/share/dou/`，其他系统使用各自的标准目录。设置环境变量 `DOU_HOME` 可以把它们集中到一处。登录信息以明文保存，在 Linux 和 macOS 上只有你自己的账号可以读取。`dou logout` 会删除它。
 
-## 退出码
-
-0 成功；1 一般错误；2 参数或清单有误；3 需要登录；4 被限流或要求验证；5 批次没有全部完成；6 需要用户决定，或被配置禁止。
-
-## 开发
+## 参与开发
 
 ```bash
 cargo test
@@ -97,10 +171,10 @@ cargo clippy --all-targets
 cargo fmt --check
 ```
 
-`tests/cli.rs` 用本机的模拟豆瓣运行真正的程序，不访问外网。术语见 [GLOSSARY.md](GLOSSARY.md)，设计见 [docs/superpowers/specs](docs/superpowers/specs)。
+`tests/cli.rs` 用本机的模拟豆瓣运行真正的程序，不访问外网。术语见 [GLOSSARY.md](GLOSSARY.md)，设计见 [docs/superpowers/specs](docs/superpowers/specs)。写入参数以豆瓣移动网页的标记脚本 `talion/js/card/interest.js` 为准，接口出问题时先对照它。
 
-写入参数以豆瓣移动网页的标记脚本 `talion/js/card/interest.js` 为准：标签用逗号连接，广播由 `sync_douban` 控制。接口出问题时先对照它。
+发布新版本时，修改 `Cargo.toml` 里的 `version`，运行一次 `cargo build` 更新 `Cargo.lock`，然后推送到 `main`。三个系统的测试都通过后，GitHub Actions 会编译并发布，使用者随后自动收到更新。没有改版本号的推送不会发布。
 
 ## 许可
 
-MIT。部分代码移植自 MrCroxx/douban-cli，见 [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)。
+[MIT](LICENSE)。部分代码移植自 [MrCroxx/douban-cli](https://github.com/MrCroxx/douban-cli)，见 [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)。

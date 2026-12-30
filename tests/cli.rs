@@ -20,7 +20,11 @@ struct Site {
     /// 网页列表也看不到任何书。
     web_list_empty: bool,
     login_polls: usize,
+    /// GitHub 上的最新版本：版本号、程序内容、校验文件。
+    release: Option<(&'static str, String, String)>,
 }
+
+const COPY: &str = if cfg!(windows) { "copy.exe" } else { "copy" };
 
 struct World {
     home: tempfile::TempDir,
@@ -83,7 +87,7 @@ impl World {
         let home = tempfile::tempdir().unwrap();
         std::fs::write(
             home.path().join("config.toml"),
-            "request_interval_ms = \"0\"\n",
+            "request_interval_ms = \"0\"\nauto_update = \"off\"\n",
         )
         .unwrap();
         World { home, url, site }
@@ -96,7 +100,14 @@ impl World {
     fn run_with_input(&self, args: &[&str], input: &str) -> (i32, Value) {
         use std::io::Write;
         use std::process::Stdio;
-        let mut child = Command::new(env!("CARGO_BIN_EXE_dou"))
+        // 更新测试会替换程序，所以运行的是它自己的副本。
+        let copy = self.path(COPY);
+        let program = if copy.exists() {
+            copy
+        } else {
+            env!("CARGO_BIN_EXE_dou").into()
+        };
+        let mut child = Command::new(program)
             .args(args)
             .current_dir(self.home.path())
             .env("DOU_HOME", self.home.path())
@@ -199,6 +210,16 @@ fn respond(
     is_post: bool,
     logged_in: bool,
 ) -> Reply {
+    if let Some(rest) = path.strip_prefix("/OyatsuSuki/dou-cli/releases/") {
+        let (version, program, sums) = site.release.clone().unwrap();
+        if rest == "latest" {
+            let page = format!("https://github.com/OyatsuSuki/dou-cli/releases/tag/v{version}");
+            return (302, json!({}), Some(("Location", page)));
+        }
+        let name = rest.strip_prefix(&format!("download/v{version}/")).unwrap();
+        let content = if name == "SHA256SUMS" { sums } else { program };
+        return (200, Value::String(content), None);
+    }
     if path == "/j/mobile/login/qrlogin_code" {
         let payload = json!({"code": "QR", "login_url": "https://example.invalid/qr", "img": "https://example.invalid/qr.png"});
         return (200, json!({"status": "success", "payload": payload}), None);
@@ -808,6 +829,36 @@ fn private_files_are_only_readable_by_the_owner() {
 }
 
 #[test]
+fn plans_are_kept_in_one_place_by_default() {
+    let w = World::new();
+    let dir_of = |out: &Value| {
+        PathBuf::from(out["file"].as_str().unwrap())
+            .parent()
+            .unwrap()
+            .to_path_buf()
+    };
+    let exported = w.ok(&["plan", "export", "--status", "想读"]);
+    assert_eq!(dir_of(&exported), w.path("plans"));
+
+    let custom = w.path("elsewhere");
+    w.ok(&["config", "set", "plan_dir", custom.to_str().unwrap()]);
+    let exported = w.ok(&["plan", "export"]);
+    assert_eq!(dir_of(&exported), custom);
+
+    std::fs::write(custom.join("mine.csv"), "id,new_status\n1,done\n").unwrap();
+    assert_eq!(
+        w.ok(&["plan", "run", "mine.csv"])["summary"],
+        json!({"planned": 1})
+    );
+    w.fails(&["plan", "run", "missing.csv"], 2, "invalid_input");
+    w.fails(
+        &["config", "set", "plan_dir", "relative/dir"],
+        2,
+        "invalid_input",
+    );
+}
+
+#[test]
 fn files_are_not_overwritten_without_force() {
     let w = World::new();
     w.plan("用户还没执行的内容");
@@ -818,4 +869,116 @@ fn files_are_not_overwritten_without_force() {
     let backup: Value =
         serde_json::from_str(&std::fs::read_to_string(w.path("backup.json")).unwrap()).unwrap();
     assert_eq!(backup.as_array().unwrap().len(), 4);
+}
+
+/// 登录并准备一个可被替换的程序副本，GitHub 上有 99.0.0 版。
+fn world_with_release(program: &str, sum: Option<&str>) -> World {
+    use sha2::{Digest, Sha256};
+    let w = World::new();
+    std::fs::copy(env!("CARGO_BIN_EXE_dou"), w.path(COPY)).unwrap();
+    let actual: String = Sha256::digest(program)
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect();
+    let asset = format!(
+        "dou-{}-{}{}",
+        std::env::consts::OS,
+        std::env::consts::ARCH,
+        std::env::consts::EXE_SUFFIX
+    );
+    let sums = format!("0000  dou-other\n{}  {asset}\n", sum.unwrap_or(&actual));
+    w.site.lock().unwrap().release = Some(("99.0.0", program.into(), sums));
+    w
+}
+
+fn copy_is_untouched(w: &World) -> bool {
+    std::fs::read(w.path(COPY)).unwrap() == std::fs::read(env!("CARGO_BIN_EXE_dou")).unwrap()
+}
+
+#[test]
+fn damaged_or_unusable_updates_leave_the_program_alone() {
+    let w = world_with_release("损坏的内容", Some("1234"));
+    assert_eq!(w.ok(&["update", "--check"])["newer"], "99.0.0");
+    let message = w.fails(&["update"], 1, "update_failed");
+    assert!(message.contains("校验值"), "{message}");
+    assert!(copy_is_untouched(&w));
+
+    // 校验值正确但无法运行。
+    let w = world_with_release("不是程序", None);
+    let (code, _) = w.run(&["update"]);
+    assert_eq!(code, 1);
+    assert!(copy_is_untouched(&w));
+    assert_eq!(w.ok(&["update", "--check"])["updated"], false);
+}
+
+#[cfg(unix)]
+#[test]
+fn updates_install_themselves_and_are_announced_once() {
+    let new = "#!/bin/sh\necho 'dou 99.0.0'\n";
+    let w = world_with_release(new, None);
+    w.ok(&["config", "set", "auto_update", "on"]);
+    for _ in 0..100 {
+        if !copy_is_untouched(&w) {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    }
+    assert_eq!(std::fs::read_to_string(w.path(COPY)).unwrap(), new);
+
+    // 新程序只是个替身，用原程序看提示。
+    std::thread::sleep(std::time::Duration::from_millis(300));
+    std::fs::remove_file(w.path(COPY)).unwrap();
+    let (_, first) = w.run(&["tags"]);
+    assert!(
+        first["notices"][0].as_str().unwrap().contains("99.0.0"),
+        "{first}"
+    );
+    let (_, second) = w.run(&["tags"]);
+    assert_eq!(second["notices"], json!([]));
+}
+
+#[test]
+fn an_excel_plan_is_read_like_a_csv_plan() {
+    let w = World::new();
+    let exported = w.ok(&["plan", "export", "--status", "wish"]);
+    let file = PathBuf::from(exported["file"].as_str().unwrap());
+    assert_eq!(file.extension().unwrap(), "xlsx");
+    let name = file.file_name().unwrap().to_str().unwrap();
+    let message = w.fails(&["plan", "run", name], 2, "invalid_input");
+    assert!(message.contains("颜色"), "{message}");
+
+    // 像表格软件那样保存：评分是数字，日期是日期单元格。
+    let mut book = rust_xlsxwriter::Workbook::new();
+    let sheet = book.add_worksheet();
+    sheet
+        .write_row(
+            0,
+            0,
+            ["书名", "ID", "新状态", "新评分", "新标签", "读过日期"],
+        )
+        .unwrap();
+    sheet.write_row(1, 0, ["国富论", "1", "读过"]).unwrap();
+    sheet.write_number(1, 3, 5.0).unwrap();
+    sheet.write_string(1, 4, "经济 重读").unwrap();
+    let date = rust_xlsxwriter::ExcelDateTime::from_ymd(2013, 5, 6).unwrap();
+    let format = rust_xlsxwriter::Format::new().set_num_format("yyyy/m/d");
+    sheet
+        .write_datetime_with_format(1, 5, &date, &format)
+        .unwrap();
+    sheet.write_row(2, 0, ["三体", "2", "在读"]).unwrap();
+    book.save(w.path("mine.xlsx")).unwrap();
+
+    let done = w.ok(&[
+        "plan",
+        "run",
+        "mine.xlsx",
+        "--apply",
+        "--on-date-change",
+        "accept",
+    ]);
+    assert_eq!(done["summary"], json!({"applied": 2}));
+    let first = w.live("1");
+    assert_eq!(first["status"], "done");
+    assert_eq!(first["tags"], json!(["经济", "重读"]));
+    assert_eq!(w.live("2")["status"], "doing");
 }
