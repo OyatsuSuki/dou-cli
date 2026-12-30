@@ -115,15 +115,22 @@ impl Range {
     fn lacks(&self, kind: PostKind) -> Option<&'static str> {
         let only = |has: PostKind, reason| (kind != has).then_some(reason);
         match self {
-            Range::Everywhere => None,
+            Range::Everywhere => (kind == PostKind::Annotation)
+                .then_some("豆瓣没有全站读书笔记搜索；请加 --of <人或图书>"),
             Range::Groups { .. } | Range::JoinedGroups => only(PostKind::Topic, "小组里只有帖子"),
             Range::Feed => only(PostKind::Status, "动态里只有广播"),
-            Range::Works(_) => only(PostKind::Review, "作品里只有长篇评论"),
+            Range::Works(works) => match kind {
+                PostKind::Review => None,
+                PostKind::Annotation => works
+                    .iter()
+                    .all(|(k, _)| *k != WorkKind::Book)
+                    .then_some("只有图书有读书笔记"),
+                _ => Some("作品里只有长篇评论和图书笔记"),
+            },
             Range::Person(person) => match kind {
                 PostKind::Topic if !person.is_me => Some(
                     "豆瓣不提供某个人发过的帖子，请同时写上小组，例如 --of <主页链接> --of <小组链接>",
                 ),
-                PostKind::Annotation => Some("豆瓣没有某个人的笔记列表"),
                 _ => None,
             },
             Range::Collections(places) => {
@@ -137,8 +144,11 @@ impl Range {
 
     /// 留下这里有的类型；`kinds` 为空表示不限。点名要的没有时告诉用户。
     fn kinds(&self, kinds: &[PostKind], notices: &mut Vec<String>) -> Result<Vec<PostKind>> {
-        let wanted = if kinds.is_empty() {
-            &PostKind::ALL
+        let wanted: &[PostKind] = if kinds.is_empty() {
+            match self {
+                Range::Collections(_) => &PostKind::ALL,
+                _ => &PostKind::COMMUNITY,
+            }
         } else {
             kinds
         };
@@ -156,7 +166,7 @@ impl Range {
             return invalid(reasons.join("；"));
         }
         // 没有写类型，或写的是“社区”时，只提一下容易以为已经包括的帖子。
-        let is_named = !kinds.is_empty() && kinds.len() < PostKind::ALL.len();
+        let is_named = !kinds.is_empty() && kinds.len() < PostKind::COMMUNITY.len();
         for (reason, labels) in reasons {
             if is_named || labels.contains(&PostKind::Topic.label()) {
                 notices.push(format!("没有包括{}：{reason}", labels.join("、")));
@@ -596,10 +606,18 @@ fn sources<'a>(
     let wants = |kind| kinds.contains(&kind);
     let mut sources = Vec::new();
     match range {
-        Range::Works(works) => sources.extend(works.iter().map(|(kind, id)| {
-            let read = |page| douban.work_reviews(*kind, id, page);
-            Source::new("作品的评论", THOROUGH, read)
-        })),
+        Range::Works(works) => {
+            for (kind, id) in works {
+                if wants(PostKind::Review) {
+                    let read = |page| douban.work_reviews(*kind, id, page);
+                    sources.push(Source::new("作品的评论", THOROUGH, read));
+                }
+                if wants(PostKind::Annotation) && *kind == WorkKind::Book {
+                    let read = |page| douban.book_annotations(id, page);
+                    sources.push(Source::new("图书的笔记", THOROUGH, read));
+                }
+            }
+        }
         Range::Feed => sources.push(Source::new("动态", THOROUGH, |page| douban.feed(page))),
         Range::JoinedGroups => {
             let read = |page| douban.joined_group_topics(page);
@@ -630,6 +648,10 @@ fn sources<'a>(
             if wants(PostKind::Review) {
                 let read = |page| douban.user_reviews(&author.id, page);
                 sources.push(Source::new("评论列表", usize::MAX, read));
+            }
+            if wants(PostKind::Annotation) {
+                let read = |page| douban.user_annotations(author, page);
+                sources.push(Source::new("笔记列表", usize::MAX, read));
             }
             if wants(PostKind::Status) {
                 let read = |page| douban.user_statuses(author, page);
