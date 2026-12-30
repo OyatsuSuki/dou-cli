@@ -9,6 +9,7 @@ use std::time::{Duration, Instant};
 const MOBILE_UA: &str = "Mozilla/5.0 (iPhone; CPU iPhone OS 17_6 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.6 Mobile/15E148 Safari/604.1";
 const DESKTOP_UA: &str = "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/143.0.0.0 Safari/537.36";
 pub const PAGE_SIZE: usize = 50;
+const WEB_PAGE_SIZE: usize = 15;
 
 struct Hosts {
     mobile: String,
@@ -191,22 +192,58 @@ impl Douban {
         })
     }
 
-    /// 当前账号对一个作品的记录；`None` 表示没有标记过。返回值同时带上作品标题。
-    pub fn my_record(&self, kind: WorkKind, id: &str) -> Result<(String, Option<Record>)> {
-        let work = self.raw_work(kind, id)?;
-        let title = text(&work["title"]);
-        // 字段不存在时不能当作“没有标记过”，否则会覆盖原有内容。
-        match work.get("interest") {
-            Some(Value::Null) => Ok((title, None)),
-            Some(interest) => Ok((title, Some(parse_record(kind, &work, interest)?))),
-            None => Err(Error::Parse(
-                "作品信息里没有个人记录字段，请确认登录仍然有效".into(),
-            )),
+    /// 桌面网页列表中，从 `start` 起一个接口页范围内的作品 ID。
+    /// 列表接口会漏掉个别记录（总数却算上），网页列表用来找出它们。
+    pub fn web_list_ids(&self, status: Status, start: usize) -> Result<Vec<String>> {
+        let session = self.session()?;
+        let book = &self.hosts.book;
+        let name = match status {
+            Status::Wish => "wish",
+            Status::Doing => "do",
+            Status::Done => "collect",
+        };
+        let mut ids = Vec::new();
+        let first = start / WEB_PAGE_SIZE * WEB_PAGE_SIZE;
+        for offset in (first..start + PAGE_SIZE).step_by(WEB_PAGE_SIZE) {
+            let url = format!(
+                "{book}/people/{}/{name}?sort=time&start={offset}&mode=grid",
+                session.user_id
+            );
+            let reply = self.send(&url, book, false, Some(&session.cookie_header()), None)?;
+            if reply.status != 200 {
+                return Err(Error::Api {
+                    status: reply.status,
+                    message: "读取网页列表失败".into(),
+                });
+            }
+            ids.extend(list_item_ids(&reply.body));
         }
+        Ok(ids)
     }
 
-    pub fn raw_work(&self, kind: WorkKind, id: &str) -> Result<Value> {
-        self.api(&format!("{}/{id}", kind.as_str()), None)
+    /// 当前账号对一个作品的记录；`None` 表示没有标记过。返回值同时带上作品标题。
+    ///
+    /// 不能用作品详情（`book/{id}`）里的 `interest`：网页登录下它总是 null，
+    /// 会把已有记录误认成没有标记过。
+    pub fn my_record(&self, kind: WorkKind, id: &str) -> Result<(String, Option<Record>)> {
+        let interest = self.raw_interest(kind, id)?;
+        if interest["status"] == "unmark" {
+            let work = self.api(&format!("{}/{id}", kind.as_str()), None)?;
+            return Ok((text(&work["title"]), None));
+        }
+        let record = parse_record(kind, &interest["subject"], &interest)?;
+        if record.id != id {
+            return Err(Error::Parse(format!(
+                "请求作品 {id}，却返回了 {}",
+                record.id
+            )));
+        }
+        Ok((record.title.clone(), Some(record)))
+    }
+
+    pub fn raw_interest(&self, kind: WorkKind, id: &str) -> Result<Value> {
+        let ck = self.ck()?;
+        self.api(&format!("{}/{id}/interest?ck={ck}", kind.as_str()), None)
     }
 
     /// 参数以豆瓣移动网页自己的标记脚本为准（`talion/js/card/interest.js`）：
@@ -330,6 +367,16 @@ impl Douban {
             },
         )
     }
+}
+
+fn list_item_ids(html: &str) -> impl Iterator<Item = String> {
+    html.split("class=\"subject-item\"")
+        .skip(1)
+        .filter_map(|item| {
+            let rest = item.split_once("/subject/")?.1;
+            let id: String = rest.chars().take_while(char::is_ascii_digit).collect();
+            (!id.is_empty()).then_some(id)
+        })
 }
 
 fn read_json(reply: &Reply) -> Result<Value> {

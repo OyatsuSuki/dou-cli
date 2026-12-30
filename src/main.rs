@@ -358,13 +358,13 @@ fn run(command: Command) -> Result<Output> {
         Command::Inspect { id } => {
             plan::check_id(&id)?;
             let douban = app.douban()?;
-            let work = douban.raw_work(KIND, &id)?;
+            let interest = douban.raw_interest(KIND, &id)?;
             // 表单只是参考，读不到也不影响查看记录。
             let form = match douban.mark_form(&id) {
                 Ok(html) => json!({"fields": form_fields(&html), "html": html}),
                 Err(e) => json!({"error": e.to_string()}),
             };
-            Ok(json!({"title": work["title"], "interest": work["interest"], "form": form}).into())
+            Ok(json!({"interest": interest, "form": form}).into())
         }
     }
 }
@@ -417,23 +417,36 @@ impl App {
         let mut records: BTreeMap<String, Record> = BTreeMap::new();
         let mut notices = Vec::new();
         for status in Status::ALL {
-            let (mut start, mut got) = (0, 0);
-            loop {
+            let (mut start, mut got, mut short_pages) = (0, 0, Vec::new());
+            let total = loop {
                 let page = douban.my_records(KIND, status, start)?;
+                if page.records.len() < PAGE_SIZE.min(page.total.saturating_sub(start)) {
+                    short_pages.push(start);
+                }
                 got += page.records.len();
                 records.extend(page.records.into_iter().map(|r| (r.id.clone(), r)));
                 start += PAGE_SIZE;
                 eprintln!("{}：{got}/{}", status.label(), page.total);
                 if start >= page.total {
-                    if got < page.total {
-                        notices.push(format!(
-                            "“{}”应有 {} 条，豆瓣只返回 {got} 条；本次不更新“已移除”状态",
-                            status.label(),
-                            page.total
-                        ));
-                    }
-                    break;
+                    break page.total;
                 }
+            };
+            let mut problem = String::new();
+            match find_omitted(&douban, status, &short_pages, &records) {
+                Ok(found) => {
+                    got += found.len();
+                    for record in found {
+                        eprintln!("{}：补上列表漏掉的《{}》", status.label(), record.title);
+                        records.insert(record.id.clone(), record);
+                    }
+                }
+                Err(e) => problem = format!("（查找时出错：{e}）"),
+            }
+            if got < total {
+                notices.push(format!(
+                    "“{}”应有 {total} 条，只取到 {got} 条{problem}；本次不更新“已移除”状态",
+                    status.label()
+                ));
             }
         }
         let complete = notices.is_empty();
@@ -718,6 +731,26 @@ impl App {
             }
         }
     }
+}
+
+/// 逐本读取网页列表里有、列表接口却漏掉的记录。
+fn find_omitted(
+    douban: &Douban,
+    status: Status,
+    short_pages: &[usize],
+    known: &BTreeMap<String, Record>,
+) -> Result<Vec<Record>> {
+    let mut found: Vec<Record> = Vec::new();
+    for start in short_pages {
+        for id in douban.web_list_ids(status, *start)? {
+            if known.contains_key(&id) || found.iter().any(|r| r.id == id) {
+                continue;
+            }
+            let record = douban.my_record(KIND, &id)?.1;
+            found.extend(record.filter(|r| r.state.status == status));
+        }
+    }
+    Ok(found)
 }
 
 fn exact_change(

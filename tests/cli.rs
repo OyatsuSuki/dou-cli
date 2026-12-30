@@ -17,6 +17,8 @@ struct Site {
     ignore_private: bool,
     /// 列表接口隐藏最后一条，但总数不变。
     hide_last: bool,
+    /// 网页列表也看不到任何书。
+    web_list_empty: bool,
     login_polls: usize,
 }
 
@@ -176,7 +178,11 @@ fn serve(mut request: tiny_http::Request, site: &Mutex<Site>) {
         is_post,
         logged_in,
     );
-    let mut response = tiny_http::Response::from_string(value.to_string()).with_status_code(status);
+    let mut response = tiny_http::Response::from_string(match value {
+        Value::String(html) => html,
+        json => json.to_string(),
+    })
+    .with_status_code(status);
     if let Some((name, value)) = header {
         response.add_header(tiny_http::Header::from_bytes(name, value).unwrap());
     }
@@ -275,6 +281,25 @@ fn respond(
         });
         return (200, record.clone(), None);
     }
+    if let Some(name) = path.strip_prefix("/people/42/") {
+        let status = match name {
+            "wish" => "mark",
+            "do" => "doing",
+            _ => "done",
+        };
+        let start: usize = query["start"].parse().unwrap();
+        let html: String = site
+            .works
+            .iter()
+            .filter(|(_, w)| !site.web_list_empty && w["interest"]["status"] == status)
+            .skip(start)
+            .take(15)
+            .map(|(id, _)| {
+                format!("<li class=\"subject-item\"><a href=\"https://book.douban.com/subject/{id}/\"></a></li>")
+            })
+            .collect();
+        return (200, Value::String(html), None);
+    }
     if path == "/rexxar/api/v2/user/42" {
         return (200, json!({"id": "42", "name": "测试"}), None);
     }
@@ -302,11 +327,29 @@ fn respond(
             None,
         );
     }
-    if let Some(work) = path
-        .strip_prefix("/rexxar/api/v2/book/")
-        .and_then(|id| site.works.get(id))
-    {
-        return (200, work.clone(), None);
+    if let Some(rest) = path.strip_prefix("/rexxar/api/v2/book/") {
+        let (id, wants_interest) = match rest.strip_suffix("/interest") {
+            Some(id) => (id, true),
+            None => (rest, false),
+        };
+        if let Some(work) = site.works.get(id) {
+            // 与真实豆瓣一致：作品详情里的 interest 总是 null，个人记录要单独读取。
+            let mut detail = work.clone();
+            detail["interest"] = Value::Null;
+            if !wants_interest {
+                return (200, detail, None);
+            }
+            if query.get("ck").map(String::as_str) != Some("CK") {
+                let error = json!({"msg": "need_permission", "code": 1000});
+                return (403, error, None);
+            }
+            let mut interest = work["interest"].clone();
+            if interest.is_null() {
+                return (200, json!({"status": "unmark", "popular_tags": []}), None);
+            }
+            interest["subject"] = detail;
+            return (200, interest, None);
+        }
     }
     (
         404,
@@ -565,6 +608,17 @@ fn deleted_and_created_records_can_be_undone() {
 }
 
 #[test]
+fn editing_one_field_of_one_book_keeps_the_rest() {
+    let w = World::new();
+    w.ok(&["set", "4", "--rating", "4", "--apply"]);
+    let live = w.live("4");
+    assert_eq!(
+        (&live["comment"], &live["tags"]),
+        (&json!("好"), &json!(["小说"]))
+    );
+}
+
+#[test]
 fn write_settings_apply_to_their_own_commands() {
     let w = World::new();
     w.ok(&["config", "set", "write_single", "apply"]);
@@ -663,9 +717,19 @@ fn sync_keeps_everything_and_reports_the_tag_library() {
     assert_eq!(tags["tags"].as_array().unwrap().len(), 3);
     assert_eq!(tags["untagged_records"], 2);
 
-    // 列表不完整时，不能把缺少的记录当成已移除。
+    // 列表接口漏掉的记录从网页列表补上；补不上时，不能当成已移除。
     w.site.lock().unwrap().hide_last = true;
-    assert_eq!(w.ok(&["sync"])["complete"], false);
+    let filled = w.ok(&["sync"]);
+    assert_eq!(
+        (&filled["complete"], &filled["records"]),
+        (&json!(true), &json!(4))
+    );
+    w.site.lock().unwrap().web_list_empty = true;
+    let partial = w.ok(&["sync"]);
+    assert_eq!(
+        (&partial["complete"], &partial["records"]),
+        (&json!(false), &json!(2))
+    );
     assert_eq!(w.ok(&["list"])["total"], 4);
     {
         let mut site = w.site.lock().unwrap();
