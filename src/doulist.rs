@@ -163,10 +163,10 @@ impl Douban {
             }),
             _ => None,
         });
-        Ok(Batch {
-            posts: posts.collect(),
-            more: next_start(&html, start).is_some(),
-        })
+        Ok(Batch::new(
+            posts.collect(),
+            next_start(&html, start).is_some(),
+        ))
     }
 
     fn doulist_page(&self, id: &str, query: &str) -> Result<String> {

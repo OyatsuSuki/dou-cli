@@ -320,6 +320,19 @@ impl Store {
             .optional()?)
     }
 
+    /// 上次看到这里时，最新的内容是什么时间的。
+    pub fn last_seen(&self, place: &str) -> Result<Option<String>> {
+        self.meta(&format!("seen:{place}"))
+    }
+
+    pub fn save_seen(&self, place: &str, time: &str) -> Result<()> {
+        self.db.execute(
+            "INSERT OR REPLACE INTO meta VALUES (?1, ?2)",
+            [format!("seen:{place}"), time.into()],
+        )?;
+        Ok(())
+    }
+
     /// 某条提示是否第一次出现；调用后即视为已提示。
     pub fn first_time(&self, notice: &str) -> Result<bool> {
         let changed = self.db.execute(

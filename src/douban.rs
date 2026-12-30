@@ -236,9 +236,14 @@ impl Douban {
         }
     }
 
-    /// 当前账号在一个栏目里某一状态的一页记录，包含仅自己可见的。
-    pub fn my_records(&self, section: &str, status: Status, start: usize) -> Result<Page> {
-        let user = &self.session()?.user_id;
+    /// 一个人在一个栏目里某一状态的一页记录，新的在前。自己的包含仅自己可见的。
+    pub fn records_of(
+        &self,
+        user: &str,
+        section: &str,
+        status: Status,
+        start: usize,
+    ) -> Result<Page> {
         let page = self.api(
             &format!(
                 "user/{user}/interests?type={section}&status={}&start={start}&count={PAGE_SIZE}",
@@ -678,7 +683,7 @@ fn split_abstract(info: &str) -> (Vec<String>, Vec<String>, String) {
 }
 
 /// 豆瓣评分；人数不足时豆瓣返回 0。
-fn score(rating: &Value) -> Option<f64> {
+pub(crate) fn score(rating: &Value) -> Option<f64> {
     rating["value"].as_f64().filter(|v| *v > 0.0)
 }
 
@@ -697,7 +702,7 @@ pub(crate) fn text(value: &Value) -> String {
     value.as_str().unwrap_or_default().trim().to_string()
 }
 
-fn list(value: &Value) -> Vec<String> {
+pub(crate) fn list(value: &Value) -> Vec<String> {
     match value {
         Value::Array(items) => items.iter().map(text).filter(|s| !s.is_empty()).collect(),
         Value::String(s) if !s.trim().is_empty() => vec![s.trim().to_string()],

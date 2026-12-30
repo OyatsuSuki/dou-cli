@@ -1,5 +1,6 @@
 mod cli;
 mod doulists;
+mod lists;
 mod objects;
 mod output;
 mod posts;
@@ -26,7 +27,8 @@ use dou_cli::tagging::{self, Details, Group, Tag};
 use dou_cli::tagtable;
 use dou_cli::update::{self, Updater};
 use doulists::Edit;
-use objects::Listing;
+use lists::Works;
+use objects::{Listing, Object, Person};
 use output::*;
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
@@ -116,6 +118,7 @@ fn dispatch(app: &mut App, command: Command) -> Result<Output> {
         Command::Show(args) => app.show(args),
         Command::List(args) => app.list(&args),
         Command::Stats {
+            of,
             filter,
             by,
             limit,
@@ -125,7 +128,7 @@ fn dispatch(app: &mut App, command: Command) -> Result<Output> {
                 .iter()
                 .map(|b| Dimension::parse(b))
                 .collect::<Result<Vec<_>>>()?;
-            app.stats(&filter, by, limit, min_count)
+            app.stats(of.as_deref(), &filter, by, limit, min_count)
         }
         Command::Set {
             targets,
@@ -273,7 +276,7 @@ impl App {
 
     /// 一个栏目的全部记录，以及没能取全的说明。
     fn fetch_section(&self, section: &str) -> Result<(Vec<Record>, Vec<String>)> {
-        let douban = self.douban()?;
+        let (douban, user) = (self.douban()?, self.session()?.user_id);
         let mut records: BTreeMap<String, Record> = BTreeMap::new();
         let mut problems = Vec::new();
         // 影视里只有剧集有“在看”，说法与电影相同。
@@ -285,7 +288,7 @@ impl App {
             // 翻页期间列表变化会让同一个作品出现两次，所以按 ID 计数。
             let (mut start, mut ids, mut short_pages) = (0, BTreeSet::new(), Vec::new());
             let total = loop {
-                let page = douban.my_records(section, status, start)?;
+                let page = douban.records_of(&user, section, status, start)?;
                 if page.records.len() < PAGE_SIZE.min(page.total.saturating_sub(start)) {
                     short_pages.push(start);
                 }
@@ -342,29 +345,9 @@ impl App {
         )))
     }
 
+    /// 自己的记录，从本地库读。
     fn select(&self, args: &FilterArgs) -> Result<Vec<Record>> {
-        for date in [&args.marked_before, &args.marked_after]
-            .into_iter()
-            .flatten()
-        {
-            if chrono::NaiveDate::parse_from_str(date, "%Y-%m-%d").is_err() || date.len() != 10 {
-                return invalid(format!("日期“{date}”应写成 2018-01-01 这样的格式"));
-            }
-        }
-        let filter = Filter {
-            kinds: args.kinds.parse()?,
-            status: args.status.as_deref().map(StatusWord::parse).transpose()?,
-            tag: args.tag.clone(),
-            untagged: args.untagged,
-            query: args.query.clone(),
-            marked_before: args.marked_before.clone(),
-            marked_after: args.marked_after.clone(),
-            creator: args.creator.clone(),
-            publisher: args.publisher.clone(),
-            rating: args.rating.as_deref().map(plan::parse_rating).transpose()?,
-            min_rating: args.min_rating,
-            commented: (args.commented || args.uncommented).then_some(args.commented),
-        };
+        let filter = record_filter(args)?;
         let store = self.store()?;
         let mut records = store.records()?;
         if records.is_empty() && !self.unsynced(&store, &filter.kinds)?.is_empty() {
@@ -372,6 +355,45 @@ impl App {
         }
         records.retain(|r| filter.matches(r));
         Ok(records)
+    }
+
+    /// 别人的记录，新的在前，直接从豆瓣读，不存到本地。每一类够 `enough` 条符合条件的就停，返回是不是还有。
+    fn records_of(
+        &self,
+        person: &Person,
+        args: &FilterArgs,
+        enough: usize,
+    ) -> Result<(Vec<Record>, bool)> {
+        let filter = record_filter(args)?;
+        let douban = self.douban()?;
+        let mut records: Vec<Record> = Vec::new();
+        let mut has_more = false;
+        for (section, kinds) in sections(&filter.kinds) {
+            let wanted = |s: &Status| filter.status.is_none_or(|w| w.status == *s);
+            for status in Status::ALL.into_iter().filter(wanted) {
+                let (mut start, mut found) = (0, 0);
+                loop {
+                    let page = douban.records_of(&person.author.id, section, status, start)?;
+                    let before = records.len();
+                    records.extend(page.records.into_iter().filter(|r| filter.matches(r)));
+                    found += records.len() - before;
+                    start += PAGE_SIZE;
+                    if page.total > 0 {
+                        let read = start.min(page.total);
+                        eprintln!("{}：{read}/{}", status.label(kinds[0]), page.total);
+                    }
+                    if start >= page.total {
+                        break;
+                    }
+                    if found >= enough {
+                        has_more = true;
+                        break;
+                    }
+                }
+            }
+        }
+        records.sort_by(|a, b| b.marked_at.cmp(&a.marked_at));
+        Ok((records, has_more))
     }
 
     fn kind_of(&self, store: &Store, id: &str) -> Result<WorkKind> {
@@ -425,15 +447,17 @@ impl App {
         if args.replies || args.output.is_some() {
             return invalid("--replies 和 -o 只用于文章，请写小组帖子、日记、评论或广播的链接");
         }
-        match &args.targets[..] {
-            [target] => self.show_work(target, args.raw),
-            _ => invalid("一次只能查看一个作品"),
+        let [target] = &args.targets[..] else {
+            return invalid("除了文章，一次只能查看一个");
+        };
+        match self.object(&self.douban()?, target)? {
+            Object::Work(kind, id) => self.show_work(kind, &id, args.raw),
+            _ if args.raw => invalid("--raw 只用于作品"),
+            object => self.show_profile(object),
         }
     }
 
-    fn show_work(&self, target: &str, raw: bool) -> Result<Output> {
-        let (kind, id) = &self.resolve(&[target.to_string()])?[0];
-        let kind = *kind;
+    fn show_work(&self, kind: WorkKind, id: &str, raw: bool) -> Result<Output> {
         let douban = self.douban()?;
         let work = douban.work(kind, id)?;
         let mut record = douban.my_record(kind, id)?.1;
@@ -444,7 +468,7 @@ impl App {
         let editions: Vec<Record> = store
             .records()?
             .into_iter()
-            .filter(|r| r.id != *id && r.work().is_edition_of(&work))
+            .filter(|r| r.id != id && r.work().is_edition_of(&work))
             .collect();
         let mut table = new_table(&["项目", "内容"]);
         let state = record.as_ref().map(|r| &r.state);
@@ -452,7 +476,7 @@ impl App {
             .douban_rating
             .map(|r| format!("{r}（{} 人）", work.rating_count));
         for (name, value) in [
-            ("ID", id.clone()),
+            ("ID", id.into()),
             ("类型", kind.label().into()),
             ("标题", work.title.clone()),
             ("版本", work.edition()),
@@ -489,39 +513,51 @@ impl App {
     }
 
     fn list(&self, args: &ListArgs) -> Result<Output> {
-        let listing = self.listing(&self.douban()?, &args.range)?;
-        let is_records = matches!(listing, Listing::Records);
-        if !is_records && (args.filter.is_for_records() || args.details) {
-            return invalid("状态、标签、评分等筛选条件和 --details 只用于记录");
+        let kinds = &args.filter.kinds;
+        let listing = self.listing(&self.douban()?, &args.range, &kinds.kind)?;
+        if !matches!(listing, Listing::Records(_)) && args.filter.is_for_records() {
+            return invalid("状态、标签、评分等筛选条件只用于记录");
         }
-        let has_kinds = !args.filter.kinds.kind.is_empty();
+        if args.details && !matches!(&listing, Listing::Records(p) if p.is_me) {
+            return invalid("--details 只用于自己的记录");
+        }
+        if args.sort.is_some() && !matches!(listing, Listing::Records(_) | Listing::Posts(..)) {
+            return invalid("--sort 只用于记录和文章");
+        }
+        if args.new && !matches!(listing, Listing::Posts(..) | Listing::Notifications) {
+            return invalid("--new 只用于动态、小组动态、小组的帖子和提醒");
+        }
+        if !matches!(
+            listing,
+            Listing::Records(_)
+                | Listing::Tags
+                | Listing::Items(_)
+                | Listing::Charts
+                | Listing::Works(Works::Recommended(_))
+        ) {
+            no_kinds(!kinds.kind.is_empty())?;
+        }
         match listing {
-            Listing::Records => self.list_records(args),
-            Listing::Posts(range, kinds) => {
-                no_kinds(has_kinds)?;
-                self.list_posts(&range, &kinds, args)
-            }
-            _ if args.sort.is_some() => invalid("--sort 只用于记录和文章"),
-            Listing::Tags => self.list_tags(&args.filter.kinds.parse()?),
+            Listing::Records(person) if person.is_me => self.list_records(args),
+            Listing::Records(person) => self.list_records_of(&person, args),
+            Listing::Tags => self.list_tags(&kinds.parse()?),
             Listing::Items(id) => self.list_items(&id, args),
-            Listing::Doulists(person) => {
-                no_kinds(has_kinds)?;
-                self.list_doulists(&person, args)
-            }
+            Listing::Charts => self.list_charts(&kinds.parse()?, args),
+            Listing::Posts(range, kinds) => self.list_posts(&range, &kinds, args),
+            Listing::Works(works) => self.list_works(&works, args),
+            Listing::Comments(comments) => self.list_comments(&comments, args),
+            Listing::Doulists(person) => self.list_doulists(&person, args),
+            Listing::People(person, relation) => self.list_people(&person, relation, args),
+            Listing::Groups(person) => self.list_groups(&person, args),
+            Listing::Notifications => self.list_notifications(args),
+            Listing::Mail(person) => self.list_mail(person.as_ref(), args),
         }
     }
 
     fn list_records(&self, args: &ListArgs) -> Result<Output> {
         let filter = &args.filter;
         let mut records = self.select(filter)?;
-        // 本地库读出来就是按标记日期排的。
-        match args.sort.as_deref() {
-            None | Some("marked") => {}
-            Some("rating") => records.sort_by_key(|r| std::cmp::Reverse(r.state.rating)),
-            Some("title") => records.sort_by(|a, b| a.title.cmp(&b.title)),
-            Some("pubdate") => records.sort_by_key(|r| std::cmp::Reverse(pub_order(&r.pubdate))),
-            Some(_) => return invalid("记录的 --sort 应为 marked、rating、title 或 pubdate"),
-        }
+        sort_records(&mut records, args.sort.as_deref())?;
         let shown = args.page(&records);
         let store = self.store()?;
         let mut rows = json!(shown);
@@ -559,19 +595,25 @@ impl App {
         output: OutputArgs,
     ) -> Result<Output> {
         let douban = self.douban()?;
-        let listing = self.listing(&douban, range)?;
-        if !matches!(listing, Listing::Records) && filter.is_for_records() {
+        let listing = self.listing(&douban, range, &filter.kinds.kind)?;
+        if !matches!(listing, Listing::Records(_)) && filter.is_for_records() {
             return invalid("状态、标签、评分等筛选条件只用于记录");
         }
         match listing {
-            Listing::Records if replies => invalid("--replies 只用于文章"),
-            Listing::Records => self.export_records(filter, output),
+            Listing::Records(_) | Listing::Works(_) if replies => invalid("--replies 只用于文章"),
+            Listing::Records(person) => self.export_records(&person, filter, output),
+            Listing::Works(works) => {
+                let is_recommended = matches!(works, Works::Recommended(_));
+                no_kinds(!is_recommended && !filter.kinds.kind.is_empty())?;
+                self.export_works(&works, output)
+            }
             Listing::Items(id) => self.export_items(&id, &filter.kinds, replies, output),
             Listing::Posts(range, kinds) => {
                 no_kinds(!filter.kinds.kind.is_empty())?;
                 let mut notices = Vec::new();
-                let posts = self.posts_in(&douban, &range, &kinds, "", &mut notices)?;
-                let mut out = self.export_posts(&posts, replies, output)?;
+                let end = posts::Until::End;
+                let posts = self.posts_in(&douban, &range, &kinds, "", end, &mut notices)?;
+                let mut out = self.export_posts(&posts.list, replies, output)?;
                 out.notices.extend(notices);
                 Ok(out)
             }
@@ -579,11 +621,21 @@ impl App {
             Listing::Doulists(_) => {
                 invalid("一次只能导出一个豆列里的东西，请用 dou export --of <豆列>")
             }
+            _ => invalid("只能导出作品和文章，其他内容请用 dou list 查看"),
         }
     }
 
-    fn export_records(&self, filter: &FilterArgs, output: OutputArgs) -> Result<Output> {
-        let records = self.select(filter)?;
+    fn export_records(
+        &self,
+        person: &Person,
+        filter: &FilterArgs,
+        output: OutputArgs,
+    ) -> Result<Output> {
+        let records = if person.is_me {
+            self.select(filter)?
+        } else {
+            self.records_of(person, filter, usize::MAX)?.0
+        };
         let is_backup =
             (output.output.as_ref()).is_some_and(|f| f.extension() == Some("json".as_ref()));
         let file = if is_backup {
@@ -596,7 +648,16 @@ impl App {
                 .map(StatusWord::parse)
                 .transpose()?;
             let name = status.map_or("all", |s| s.status.as_str());
-            let rows: Vec<Cells> = records.iter().map(plan::record_cells).collect();
+            let rows: Vec<Cells> = if person.is_me {
+                records.iter().map(plan::record_cells).collect()
+            } else {
+                // 清单是用来改自己的记录的，对方的记录写在备注里。
+                let theirs = |r: &Record| {
+                    let state = describe_state(r.kind, &r.state);
+                    (r.work(), format!("{}：{state}", person.author.name))
+                };
+                self.plan_rows(records.iter().map(theirs))?
+            };
             self.save_plan(output, name, &rows)?
         };
         Ok(json!({"file": file, "records": records.len()}).into())
@@ -634,14 +695,27 @@ impl App {
 
     fn stats(
         &self,
+        of: Option<&str>,
         filter: &FilterArgs,
         by: Vec<Dimension>,
         limit: usize,
         min_count: usize,
     ) -> Result<Output> {
-        let records = self.select(filter)?;
+        let person = match of.map(|of| self.object(&self.douban()?, of)).transpose()? {
+            None => self.me()?,
+            Some(Object::Person(person)) => person,
+            Some(_) => return invalid("只能统计一个人的记录，--of 请写主页链接"),
+        };
+        let records = if person.is_me {
+            self.select(filter)?
+        } else {
+            self.records_of(&person, filter, usize::MAX)?.0
+        };
         let store = self.store()?;
         let (tags, details) = (store.tags()?, store.details()?);
+        if by.contains(&Dimension::CommonTag) && !person.is_me {
+            return invalid("常用标签只能用来统计自己的记录");
+        }
         if by.contains(&Dimension::CommonTag) && details.is_empty() {
             return invalid("还没有收集过常用标签，请先运行 dou sync --details");
         }
@@ -691,6 +765,9 @@ impl App {
         })
         .into();
         out.table = Some(table);
+        if !person.is_me {
+            return Ok(out);
+        }
         out.notices.extend(self.unsynced_notice(&store, filter)?);
         if by
             .iter()
@@ -1169,6 +1246,43 @@ impl App {
 fn no_kinds(has_kinds: bool) -> Result<()> {
     if has_kinds {
         return invalid("--kind 只用于记录、标签和豆列里的条目");
+    }
+    Ok(())
+}
+
+fn record_filter(args: &FilterArgs) -> Result<Filter> {
+    for date in [&args.marked_before, &args.marked_after]
+        .into_iter()
+        .flatten()
+    {
+        if chrono::NaiveDate::parse_from_str(date, "%Y-%m-%d").is_err() || date.len() != 10 {
+            return invalid(format!("日期“{date}”应写成 2018-01-01 这样的格式"));
+        }
+    }
+    Ok(Filter {
+        kinds: args.kinds.parse()?,
+        status: args.status.as_deref().map(StatusWord::parse).transpose()?,
+        tag: args.tag.clone(),
+        untagged: args.untagged,
+        query: args.query.clone(),
+        marked_before: args.marked_before.clone(),
+        marked_after: args.marked_after.clone(),
+        creator: args.creator.clone(),
+        publisher: args.publisher.clone(),
+        rating: args.rating.as_deref().map(plan::parse_rating).transpose()?,
+        min_rating: args.min_rating,
+        commented: (args.commented || args.uncommented).then_some(args.commented),
+    })
+}
+
+fn sort_records(records: &mut [Record], sort: Option<&str>) -> Result<()> {
+    match sort {
+        // 取出来时就是按标记日期排的。
+        None | Some("marked") => {}
+        Some("rating") => records.sort_by_key(|r| std::cmp::Reverse(r.state.rating)),
+        Some("title") => records.sort_by(|a, b| a.title.cmp(&b.title)),
+        Some("pubdate") => records.sort_by_key(|r| std::cmp::Reverse(pub_order(&r.pubdate))),
+        Some(_) => return invalid("记录的 --sort 应为 marked、rating、title 或 pubdate"),
     }
     Ok(())
 }

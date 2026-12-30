@@ -9,7 +9,7 @@ use dou_cli::douban::Douban;
 use dou_cli::error::{Error, Result, invalid};
 use dou_cli::model::WorkKind;
 use dou_cli::post::{Article, Found, Match, Post, PostKind, PostLink, Query, Sort};
-use dou_cli::post::{merge, rank};
+use dou_cli::post::{merge, normalize, rank};
 use dou_cli::store::Store;
 use dou_cli::table::write_report;
 use serde_json::{Value, json};
@@ -79,6 +79,29 @@ pub enum Range {
     /// 作品的长篇评论。
     Works(Vec<(WorkKind, String)>),
     Collections(Vec<Collection>),
+    /// 关注的人的动态。
+    Feed,
+    /// 加入的所有小组。
+    JoinedGroups,
+}
+
+/// 翻页翻到哪里为止。
+#[derive(Clone, Copy)]
+pub enum Until<'a> {
+    End,
+    /// 每个入口够这么多篇就停。
+    Enough(usize),
+    /// 遇到这个时间以前的就停。
+    Seen(&'a str),
+}
+
+/// 从一个范围里读到的文章。
+pub struct Posts {
+    pub list: Vec<Post>,
+    /// 一共有多少篇；没有读全、豆瓣也没有写明时不知道。
+    total: Option<usize>,
+    /// 后面还有。
+    more: bool,
 }
 
 /// 收着文章的一处地方。
@@ -93,7 +116,8 @@ impl Range {
         let only = |has: PostKind, reason| (kind != has).then_some(reason);
         match self {
             Range::Everywhere => None,
-            Range::Groups { .. } => only(PostKind::Topic, "小组里只有帖子"),
+            Range::Groups { .. } | Range::JoinedGroups => only(PostKind::Topic, "小组里只有帖子"),
+            Range::Feed => only(PostKind::Status, "动态里只有广播"),
             Range::Works(_) => only(PostKind::Review, "作品里只有长篇评论"),
             Range::Person(person) => match kind {
                 PostKind::Topic if !person.is_me => Some(
@@ -141,6 +165,19 @@ impl Range {
         Ok(available)
     }
 
+    /// 会不断有新内容的地方，记下上次看到哪里时用的名字。
+    fn place(&self) -> Option<String> {
+        match self {
+            Range::Feed => Some("feed".into()),
+            Range::JoinedGroups => Some("groups".into()),
+            Range::Groups { groups, .. } => match &groups[..] {
+                [group] => Some(format!("group:{}", group.id)),
+                _ => None,
+            },
+            _ => None,
+        }
+    }
+
     /// 这里的文章是一个确定的集合，而不是豆瓣搜索给出的。
     fn is_listed(&self) -> bool {
         !matches!(self, Range::Everywhere | Range::Groups { .. })
@@ -164,9 +201,12 @@ impl App {
         let douban = self.douban()?;
         let range = self.range(&douban, &args)?;
         let mut notices = Vec::new();
-        let posts = self.posts_in(&douban, &range, kinds, &query.text, &mut notices)?;
+        let (text, end) = (&query.text, Until::End);
+        let posts = self.posts_in(&douban, &range, kinds, text, end, &mut notices)?;
 
-        let mut found: Vec<Found> = (posts.into_iter()).map(|p| Found::new(p, &query)).collect();
+        let mut found: Vec<Found> = (posts.list.into_iter())
+            .map(|p| Found::new(p, &query))
+            .collect();
         let sort = match args.sort.as_deref() {
             Some("time") => Sort::Time,
             Some("likes") => Sort::Likes,
@@ -241,20 +281,75 @@ impl App {
 
     pub fn list_posts(&self, range: &Range, kinds: &[PostKind], args: &ListArgs) -> Result<Output> {
         let mut notices = Vec::new();
-        let mut posts = self.posts_in(&self.douban()?, range, kinds, "", &mut notices)?;
+        let (store, place) = (self.store()?, range.place());
+        if args.new && place.is_none() {
+            return invalid("--new 只用于动态、小组动态、小组的帖子和提醒");
+        }
+        let seen = match &place {
+            Some(place) => store.last_seen(place)?,
+            None => None,
+        };
+        let until = match (&seen, &args.sort) {
+            (Some(seen), _) if args.new => Until::Seen(seen),
+            // 要排序就得先读全。
+            (_, Some(_)) => Until::End,
+            _ => Until::Enough(args.window().end),
+        };
+        let Posts {
+            list: mut posts,
+            mut total,
+            mut more,
+        } = self.posts_in(&self.douban()?, range, kinds, "", until, &mut notices)?;
+        if let Some(place) = &place
+            && args.offset == 0
+        {
+            let newest = posts.iter().map(Post::updated_at).max().unwrap_or_default();
+            if newest > seen.as_deref().unwrap_or_default() {
+                store.save_seen(place, newest)?;
+            }
+            if args.new && seen.is_none() {
+                notices.push("这里是第一次看，列出的是最近的；下次加 --new 就只列新增的".into());
+            }
+        }
+        let is_new = |post: &Post| (seen.as_deref()).map(|seen| post.updated_at() > seen);
+        if args.new {
+            posts.retain(|p| is_new(p) != Some(false));
+            total = None;
+        }
         match args.sort.as_deref() {
+            // 几种文章放在一起时按时间排，免得前面全是一种。
+            None if kinds.len() > 1 => posts.sort_by(|a, b| b.created_at.cmp(&a.created_at)),
             None => {}
             Some("time") => posts.sort_by(|a, b| b.created_at.cmp(&a.created_at)),
             Some("likes") => posts.sort_by_key(|p| std::cmp::Reverse(p.likes)),
             Some(_) => return invalid("文章的 --sort 应为 time 或 likes"),
         }
-        let page = args.page(&posts);
-        let mut out: Output =
-            json!({"total": posts.len(), "returned": page.len(), "posts": page}).into();
+        if !more {
+            total = Some(posts.len());
+        }
+        if !(args.new && seen.is_some()) {
+            more |= posts.len() > args.window().end;
+            posts.truncate(args.window().end);
+        }
+        posts.drain(..args.offset.min(posts.len()));
+
+        let mut rows = json!(posts);
         let mut table = new_table(&["类型", "标题和摘录", "作者", "时间", "赞/回复", "链接"]);
-        table.add_rows(page.iter().map(|p| table_row(p, &p.excerpt)));
+        for (row, post) in rows.as_array_mut().into_iter().flatten().zip(&posts) {
+            let mut cells = table_row(post, &post.excerpt);
+            if let Some(is_new) = is_new(post) {
+                row["new"] = json!(is_new);
+                if is_new {
+                    cells[0] += "\n新";
+                }
+            }
+            table.add_row(cells);
+        }
+        let mut out: Output =
+            json!({"total": total, "returned": posts.len(), "more": more, "posts": rows}).into();
         out.table = Some(table);
         out.notices = notices;
+        out.notices.extend(more_notice(more));
         Ok(out)
     }
 
@@ -297,6 +392,9 @@ impl App {
                 Object::Work(kind, id) => works.push((kind, id)),
                 Object::Group(group) => groups.push(group),
                 Object::Doulist { id, name } => doulists.push(Collection::Doulist { id, name }),
+                Object::Chart(_) | Object::Article(_) => {
+                    return invalid(format!("“{target}”里没有可以查找的文章"));
+                }
             }
         }
         if people.len() > 1 {
@@ -341,23 +439,25 @@ impl App {
         Ok(Range::Collections(collections))
     }
 
-    /// 读出一个范围里的文章，去掉重复的。`words` 是交给豆瓣搜索的文字，列出时为空。
+    /// 读出一个范围里的文章，去掉重复的，以及后面是不是还有。`words` 是交给豆瓣搜索的文字，列出时为空。
     pub fn posts_in(
         &self,
         douban: &Douban,
         range: &Range,
         kinds: &[PostKind],
         words: &str,
+        until: Until,
         notices: &mut Vec<String>,
-    ) -> Result<Vec<Post>> {
+    ) -> Result<Posts> {
         let kinds = range.kinds(kinds, notices)?;
         let sources = sources(douban, range, &kinds, words, notices);
-        let mut posts = read_sources(sources, notices)?;
-        posts.retain(|p| kinds.contains(&p.kind));
+        let mut posts = read_sources(sources, until, notices)?;
+        posts.list.retain(|p| kinds.contains(&p.kind));
         if let Range::Person(by) | Range::Groups { by: Some(by), .. } = range {
-            posts.retain(|p| p.author.id == by.author.id);
+            posts.list.retain(|p| p.author.id == by.author.id);
         }
-        Ok(merge(posts))
+        posts.list = merge(posts.list);
+        Ok(posts)
     }
 
     /// 对标题和摘要里没有要找的词的，读正文核对；不相符的去掉。返回要告诉用户的情况。
@@ -500,6 +600,17 @@ fn sources<'a>(
             let read = |page| douban.work_reviews(*kind, id, page);
             Source::new("作品的评论", THOROUGH, read)
         })),
+        Range::Feed => sources.push(Source::new("动态", THOROUGH, |page| douban.feed(page))),
+        Range::JoinedGroups => {
+            let read = |page| douban.joined_group_topics(page);
+            sources.push(Source::new("小组动态", THOROUGH, read));
+        }
+        Range::Groups { groups, .. } if words.is_empty() => {
+            sources.extend(groups.iter().map(|group| {
+                let read = |page| douban.group_topics(&group.id, page);
+                Source::new("小组的帖子", THOROUGH, read)
+            }));
+        }
         Range::Groups { groups, .. } => {
             let groups = groups.iter().cloned();
             sources.extend(groups.map(|g| Source::group(douban, g, words, THOROUGH)));
@@ -563,8 +674,10 @@ fn my_topics(douban: &Douban, activity: Activity) -> Source<'_> {
 }
 
 /// 逐个读入口。个别入口失败时保留其他入口的结果，全部失败才算出错。
-fn read_sources(sources: Vec<Source>, notices: &mut Vec<String>) -> Result<Vec<Post>> {
+fn read_sources(sources: Vec<Source>, until: Until, notices: &mut Vec<String>) -> Result<Posts> {
     let mut posts = Vec::new();
+    let mut has_more = false;
+    let mut total = None;
     // 每个入口第一次失败的原因，以及涉及哪些对象。
     let mut failures: BTreeMap<&str, (Error, Vec<String>)> = BTreeMap::new();
     let mut has_read = false;
@@ -575,15 +688,29 @@ fn read_sources(sources: Vec<Source>, notices: &mut Vec<String>) -> Result<Vec<P
             continue;
         }
         eprintln!("[{at}/{count}] {}{}", source.entry, source.of);
+        let mut read = 0;
         for page in 0..source.pages {
             match (source.read)(page) {
                 Ok(batch) => {
                     has_read = true;
-                    posts.extend(batch.posts);
+                    read += batch.items.len();
+                    let is_enough = match until {
+                        Until::End => false,
+                        Until::Enough(count) => read >= count,
+                        Until::Seen(time) => batch.items.iter().all(|p| p.updated_at() <= time),
+                    };
+                    posts.extend(batch.items);
+                    // 几个入口的总数加起来没有意义：里面有重复的。
+                    total = batch.total.filter(|_| count == 1);
                     if !batch.more {
                         break;
                     }
+                    if is_enough {
+                        has_more |= matches!(until, Until::Enough(_));
+                        break;
+                    }
                     if page + 1 == source.pages && source.pages >= THOROUGH {
+                        has_more = true;
                         notices.push(format!(
                             "{}{}只看了前 {} 页，后面还有",
                             source.entry, source.of, source.pages
@@ -606,17 +733,30 @@ fn read_sources(sources: Vec<Source>, notices: &mut Vec<String>) -> Result<Vec<P
         let missed = missed.concat();
         notices.push(format!("结果不完整，{entry}{missed}没有读全：{error}"));
     }
-    Ok(posts)
+    Ok(Posts {
+        list: posts,
+        total,
+        more: has_more,
+    })
 }
 
-/// 名字相同的；没有时找名字里包含这段文字的。
+pub fn more_notice(more: bool) -> Option<String> {
+    more.then(|| "后面还有，用 --limit 多列一些，或用 --offset 往后翻".into())
+}
+
+/// 名字相同的；没有时找名字里包含这段文字的。不管大小写和空格。
 pub fn named<'a, T>(items: &'a [T], name: impl Fn(&T) -> &str, target: &str) -> Vec<&'a T> {
-    let exact: Vec<&T> = items.iter().filter(|i| name(i) == target).collect();
-    if !exact.is_empty() {
-        return exact;
+    let target = normalize(target);
+    let find = |is_match: &dyn Fn(&str) -> bool| -> Vec<&'a T> {
+        let items = items.iter().filter(|i| is_match(&normalize(name(i))));
+        items.collect()
+    };
+    let exact = find(&|name| name == target);
+    if exact.is_empty() {
+        find(&|name| name.contains(&target))
+    } else {
+        exact
     }
-    let partial = items.iter().filter(|i| name(i).contains(target));
-    partial.collect()
 }
 
 fn read_article(douban: &Douban, store: &Store, post: &Post) -> Result<Article> {
@@ -639,7 +779,12 @@ fn table_row(post: &Post, passage: &str) -> Vec<String> {
         post.kind.label().into(),
         format!("{}\n{passage}", post.heading()),
         author,
-        post.created_at.get(..10).unwrap_or_default().into(),
+        match post.created_at.as_str() {
+            "" => post.active_at.get(..10),
+            time => time.get(..10),
+        }
+        .unwrap_or_default()
+        .into(),
         format!("{}/{}", post.likes, post.replies),
         post.url.clone(),
     ]

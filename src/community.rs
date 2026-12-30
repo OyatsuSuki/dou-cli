@@ -8,6 +8,7 @@ use crate::error::{Error, Result, invalid};
 use crate::html::{between, plain, to_markdown, unescape};
 use crate::model::WorkKind;
 use crate::post::{Article, Author, Comment, Post, PostKind, PostLink};
+use serde::Serialize;
 use serde_json::Value;
 
 /// 综合搜索能翻到的范围（起点、条数）；再往后豆瓣不给。
@@ -20,12 +21,28 @@ const REVIEW_PAGE: usize = 20;
 const COMMENT_PAGE: usize = 50;
 /// 一篇内容最多读这么多页回复。
 const COMMENT_PAGES: usize = 20;
+/// 个人广播页和首页上，每条广播从这里开始。
+const STATUS_BLOCK: &str = "<div class=\"new-status status-wrapper";
+/// 转发时，后面跟着被转发的原文。
+const RESHARED: &str = "status-real-wrapper";
 
 /// 一页结果。
-pub struct Batch {
-    pub posts: Vec<Post>,
+pub struct Batch<T = Post> {
+    pub items: Vec<T>,
     /// 后面还有。
     pub more: bool,
+    /// 总数，有的页面不写。
+    pub total: Option<usize>,
+}
+
+impl<T> Batch<T> {
+    pub fn new(items: Vec<T>, more: bool) -> Self {
+        Batch {
+            items,
+            more,
+            total: None,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -35,7 +52,7 @@ pub enum Activity {
     Liked,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct Group {
     /// 数字 ID 或小组自己起的短名，两者在豆瓣都能用。
     pub id: String,
@@ -55,10 +72,10 @@ impl Douban {
         let found = &found["contents"];
         let targets = items(found, "items")?.iter().map(|item| &item["target"]);
         let end = start + count;
-        Ok(Batch {
-            posts: targets.filter_map(parse_post).collect(),
-            more: page + 1 < MIXED_PAGES.len() && total(found) > end,
-        })
+        Ok(Batch::new(
+            targets.filter_map(parse_post).collect(),
+            page + 1 < MIXED_PAGES.len() && total(found) > end,
+        ))
     }
 
     /// 在一个小组里搜帖子，没加入的公开小组也可以。
@@ -68,10 +85,7 @@ impl Douban {
             "group/{group}/search/topic?q={}&start={start}&count={GROUP_PAGE}",
             encode(words)
         );
-        let found = self.api(&path, None).map_err(|e| match e {
-            Error::Api { status: 404, .. } => Error::Invalid(format!("没有找到小组“{group}”")),
-            e => e,
-        })?;
+        let found = self.api(&path, None).map_err(|e| no_group(e, group))?;
         listing(&found, "topics", start + GROUP_PAGE)
     }
 
@@ -86,10 +100,8 @@ impl Douban {
         let posts: Vec<Post> = (html.split("<tr class=\"pl\">").skip(1))
             .filter_map(parse_group_row)
             .collect();
-        Ok(Batch {
-            more: posts.len() == GROUP_PAGE,
-            posts,
-        })
+        let more = posts.len() == GROUP_PAGE;
+        Ok(Batch::new(posts, more))
     }
 
     pub fn search_notes(&self, words: &str, page: usize) -> Result<Batch> {
@@ -107,10 +119,8 @@ impl Douban {
         let posts: Vec<Post> = (html.split("class=\"result\"").skip(1))
             .filter_map(parse_note)
             .collect();
-        Ok(Batch {
-            more: !posts.is_empty(),
-            posts,
-        })
+        let more = !posts.is_empty();
+        Ok(Batch::new(posts, more))
     }
 
     pub fn user_notes(&self, user: &str, page: usize) -> Result<Batch> {
@@ -130,17 +140,48 @@ impl Douban {
     pub fn user_statuses(&self, user: &Author, page: usize) -> Result<Batch> {
         let path = format!("people/{}/statuses?p={}", user.id, page + 1);
         let html = self.web_page(&self.hosts.www, &path)?;
-        let blocks: Vec<&str> = (html.split("<div class=\"new-status status-wrapper").skip(1))
-            // 转发时，后面跟着被转发的原文。
-            .filter_map(|block| block.split("status-real-wrapper").next())
-            .collect();
+        let blocks: Vec<&str> = html.split(STATUS_BLOCK).skip(1).collect();
+        let posts = blocks.iter().filter_map(|b| parse_status(b, user));
+        Ok(Batch::new(posts.collect(), !blocks.is_empty()))
+    }
+
+    /// 关注的人的动态，新的在前，包括标记和转发。
+    pub fn feed(&self, page: usize) -> Result<Batch> {
+        let html = self.web_page(&self.hosts.www, &format!("?p={}", page + 1))?;
+        let blocks: Vec<&str> = html.split(STATUS_BLOCK).skip(1).collect();
+        let posts = blocks.iter().filter_map(|b| parse_update(b));
+        Ok(Batch::new(posts.collect(), !blocks.is_empty()))
+    }
+
+    /// 一个小组的帖子，最近有回复的在前，不含置顶的。
+    pub fn group_topics(&self, group: &str, page: usize) -> Result<Batch> {
+        let start = page * GROUP_PAGE;
+        let path = format!("group/{group}/topics?start={start}&count={GROUP_PAGE}&sortby=new");
+        let found = self.api(&path, None).map_err(|e| no_group(e, group))?;
+        let topics = items(&found, "topics")?.iter();
+        let posts = topics.filter(|t| t["is_ad"] != true).filter_map(|topic| {
+            let mut post = parse_post(topic)?;
+            post.active_at = seconds(&text(&topic["update_time"]));
+            Some(post)
+        });
         Ok(Batch {
-            more: !blocks.is_empty(),
-            posts: blocks
-                .into_iter()
-                .filter_map(|b| parse_status(b, user))
-                .collect(),
+            items: posts.collect(),
+            more: total(&found) > start + GROUP_PAGE,
+            total: Some(total(&found)),
         })
+    }
+
+    /// 加入的所有小组的帖子，最近有回复的在前。页面上没有作者和发表时间。
+    pub fn joined_group_topics(&self, page: usize) -> Result<Batch> {
+        let start = page * GROUP_PAGE;
+        let html = self.web_page(&self.hosts.www, &format!("group/?start={start}"))?;
+        let mut posts: Vec<Post> = (html.split("<tr class=\"pl\">").skip(1))
+            .filter_map(parse_group_row)
+            .collect();
+        for post in &mut posts {
+            post.active_at = seconds(&std::mem::take(&mut post.created_at));
+        }
+        Ok(Batch::new(posts, next_start(&html, start).is_some()))
     }
 
     /// 一个作品（包括它的其他版本）的长篇评论，热门的在前。
@@ -161,8 +202,9 @@ impl Douban {
         let total: usize = total.trim_end_matches(')').parse().unwrap_or_default();
         let reviews = html.split("<div data-cid=\"").skip(1);
         Ok(Batch {
-            posts: reviews.filter_map(|r| parse_review(r, work)).collect(),
+            items: reviews.filter_map(|r| parse_review(r, work)).collect(),
             more: total > start + REVIEW_PAGE,
+            total: Some(total),
         })
     }
 
@@ -184,14 +226,15 @@ impl Douban {
                 post.author.name = session.name.clone().unwrap_or_default();
             }
         }
-        Ok(Batch {
-            posts,
-            more: next_start(&html, start).is_some(),
-        })
+        Ok(Batch::new(posts, next_start(&html, start).is_some()))
     }
 
     pub fn joined_groups(&self) -> Result<Vec<Group>> {
-        let user = &self.session()?.user_id;
+        self.groups_of(&self.session()?.user_id)
+    }
+
+    /// 一个人管理的和加入的小组。
+    pub fn groups_of(&self, user: &str) -> Result<Vec<Group>> {
         let html = self.web_page(&self.hosts.www, &format!("group/people/{user}/joins"))?;
         let titles = html.split("<div class=\"title\">").skip(1);
         let groups = titles.filter_map(|title| {
@@ -243,27 +286,38 @@ impl Douban {
         })
     }
 
+    /// 一页回复，以及其中的楼中楼是否都在。
+    pub fn comments_page(&self, link: &PostLink, page: usize) -> Result<(Batch<Comment>, bool)> {
+        let start = page * COMMENT_PAGE;
+        let path = format!(
+            "{}/comments?start={start}&count={COMMENT_PAGE}&{}",
+            link.api_path(),
+            link.api_query()
+        );
+        let found = self.api(&path, None)?;
+        let threads = items(&found, "comments")?;
+        let mut comments = Vec::new();
+        let mut is_complete = true;
+        for thread in threads {
+            comments.push(parse_comment(thread, None));
+            let author = text(&thread["author"]["name"]);
+            let replies = thread["replies"].as_array().map_or(&[][..], Vec::as_slice);
+            is_complete &= count(&thread["total_replies"]) <= replies.len() as u64;
+            comments.extend(replies.iter().map(|r| parse_comment(r, Some(&author))));
+        }
+        let more = !threads.is_empty() && total(&found) > start + COMMENT_PAGE;
+        Ok((Batch::new(comments, more), is_complete))
+    }
+
     /// 回复，以及是否已经读全。
     pub fn comments(&self, link: &PostLink) -> Result<(Vec<Comment>, bool)> {
         let mut comments = Vec::new();
         let mut is_complete = true;
         for page in 0..COMMENT_PAGES {
-            let start = page * COMMENT_PAGE;
-            let path = format!(
-                "{}/comments?start={start}&count={COMMENT_PAGE}&{}",
-                link.api_path(),
-                link.api_query()
-            );
-            let found = self.api(&path, None)?;
-            let threads = items(&found, "comments")?;
-            for thread in threads {
-                comments.push(parse_comment(thread, None));
-                let author = text(&thread["author"]["name"]);
-                let replies = thread["replies"].as_array().map_or(&[][..], Vec::as_slice);
-                is_complete &= count(&thread["total_replies"]) <= replies.len() as u64;
-                comments.extend(replies.iter().map(|r| parse_comment(r, Some(&author))));
-            }
-            if threads.is_empty() || total(&found) <= start + COMMENT_PAGE {
+            let (batch, has_all) = self.comments_page(link, page)?;
+            comments.extend(batch.items);
+            is_complete &= has_all;
+            if !batch.more {
                 return Ok((comments, is_complete));
             }
         }
@@ -271,27 +325,40 @@ impl Douban {
     }
 }
 
-fn items<'a>(page: &'a Value, name: &str) -> Result<&'a Vec<Value>> {
+fn no_group(e: Error, group: &str) -> Error {
+    match e {
+        Error::Api { status: 404, .. } => Error::Invalid(format!("没有找到小组“{group}”")),
+        e => e,
+    }
+}
+
+/// 有的时间带小数，只留到秒。
+fn seconds(time: &str) -> String {
+    time.chars().take(19).collect()
+}
+
+pub(crate) fn items<'a>(page: &'a Value, name: &str) -> Result<&'a Vec<Value>> {
     (page[name].as_array()).ok_or_else(|| Error::Parse(format!("返回的内容缺少 {name}")))
 }
 
-fn total(page: &Value) -> usize {
+pub(crate) fn total(page: &Value) -> usize {
     count(&page["total"]) as usize
 }
 
-fn count(value: &Value) -> u64 {
+pub(crate) fn count(value: &Value) -> u64 {
     value.as_u64().unwrap_or_default()
 }
 
 /// 移动接口的一页列表；`end` 是这一页的末尾。
 fn listing(page: &Value, name: &str, end: usize) -> Result<Batch> {
     Ok(Batch {
-        posts: items(page, name)?.iter().filter_map(parse_post).collect(),
+        items: items(page, name)?.iter().filter_map(parse_post).collect(),
         more: total(page) > end,
+        total: Some(total(page)),
     })
 }
 
-fn parse_author(user: &Value) -> Author {
+pub(crate) fn parse_author(user: &Value) -> Author {
     Author {
         name: text(&user["name"]),
         id: text(&user["id"]),
@@ -422,40 +489,105 @@ fn parse_review(html: &str, work: &str) -> Option<Post> {
 
 /// 个人广播页里的一条；没有文字的和书影音标记返回 `None`。
 fn parse_status(html: &str, author: &Author) -> Option<Post> {
+    let (html, _) = html.split_once(RESHARED).unwrap_or((html, ""));
     if html.contains("block-subject") {
         return None;
     }
-    // 新版“动态”的链接在标题上，旧式广播的在单独的属性里。
-    let heading = between(html, "<div class=\"title\">", "</div>").unwrap_or_default();
-    let url = between(html, "data-status-url=\"", "\"").or(between(heading, "href=\"", "\""))?;
-    let mut post = Post::new(&unescape(url))?;
-    if post.kind != PostKind::Status {
-        return None;
+    let mut post = parse_status_block(html)?;
+    post.author = author.clone();
+    (!post.heading().is_empty()).then_some(post)
+}
+
+/// 首页动态里的一条。标记和转发把动作写进标题，例如“想读《某书》”。
+fn parse_update(html: &str) -> Option<Post> {
+    let (html, original) = html.split_once(RESHARED).unwrap_or((html, ""));
+    let mut post = parse_status_block(html)?;
+    let (name, rest) = speaker(html)?;
+    post.author = Author {
+        id: between(html, "data-uid=\"", "\"")
+            .unwrap_or_default()
+            .into(),
+        name,
+    };
+    let action = rest
+        .split(['\n', '<'])
+        .map(str::trim)
+        .find(|t| !t.is_empty());
+    let action = action.unwrap_or_default().trim_end_matches('：');
+    let is_topic = html.contains("data-atype=\"topic\"");
+    if html.contains("block-subject") {
+        // 标题后面的是豆瓣评分；这个人打的分写成“★★★★☆”，在短评前面。
+        let title = between(html, "<div class=\"title\">", "</a>").unwrap_or_default();
+        post.title = format!("{action}《{}》", plain(title).replace('\u{200e}', ""));
+        let stars = between(html, "class=\"rating-stars\">", "</span>").map(unescape);
+        if let Some(stars) = stars {
+            let rating = stars.chars().filter(|c| *c == '★').count();
+            post.title += &format!("，{rating} 星");
+            post.excerpt = post.excerpt.replacen(stars.trim(), "", 1).trim().into();
+        }
+    } else if !original.is_empty() {
+        let name = speaker(original).map(|s| s.0).unwrap_or_default();
+        let said = quote(original);
+        let said = if said.is_empty() {
+            heading(original)
+        } else {
+            said
+        };
+        let said: String = said.chars().take(60).collect();
+        post.title = format!("{action} {name}：{said}");
+    } else if !is_topic && action != "说" {
+        post.title = format!("{action}：{}", post.title);
     }
+    (!post.heading().is_empty()).then_some(post)
+}
+
+/// 说话的人的名字，以及名字后面的部分。
+fn speaker(html: &str) -> Option<(String, &str)> {
+    let link = html.split_once("class=\"lnk-people\"")?.1;
+    let (name, rest) = link.split_once('>')?.1.split_once("</a>")?;
+    Some((plain(name), rest))
+}
+
+fn heading(html: &str) -> String {
+    plain(between(html, "<div class=\"title\">", "</div>").unwrap_or_default())
+}
+
+fn quote(html: &str) -> String {
+    let quote = between(html, "<blockquote", "</blockquote>");
+    plain(&format!("<{}", quote.unwrap_or_default()))
+}
+
+/// 一条广播里各种类型共有的部分，不含作者。
+fn parse_status_block(html: &str) -> Option<Post> {
+    // 新版“动态”的链接在标题上，旧式广播的在单独的属性里。
+    let title = between(html, "<div class=\"title\">", "</div>").unwrap_or_default();
+    let url = between(html, "data-status-url=\"", "\"").or(between(title, "href=\"", "\""))?;
+    let mut post = Post::new(&unescape(url)).filter(|p| p.kind == PostKind::Status)?;
     let after = |name: &str| html.split_once(name).map_or("", |(_, rest)| rest);
     let number = |name: &str| {
         let value = between(after(name), "data-count=\"", "\"");
         value.and_then(|n| n.parse().ok()).unwrap_or_default()
     };
-    post.author = author.clone();
     // 豆瓣的标签里有个多余的花括号：`<a href="…"}>`，不影响按尖括号切分。
-    post.title = plain(heading);
-    post.excerpt = plain(between(html, "<blockquote>", "</blockquote>").unwrap_or_default());
+    post.title = heading(html);
+    post.excerpt = quote(html);
     post.created_at = between(after("created_at\""), "title=\"", "\"")
         .unwrap_or_default()
         .into();
     post.likes = number("like-count");
     post.replies = number("new-reply");
-    (!post.heading().is_empty()).then_some(post)
+    Some(post)
 }
 
 fn parse_comment(comment: &Value, thread_author: Option<&str>) -> Comment {
     let quoted = comment["ref_comment"]["author"]["name"].as_str();
     Comment {
+        id: text(&comment["id"]),
         author: parse_author(&comment["author"]),
         created_at: text(&comment["create_time"]),
         text: text(&comment["text"]),
         likes: count(&comment["vote_count"]),
+        rating: None,
         reply_to: quoted.or(thread_author).unwrap_or_default().into(),
     }
 }

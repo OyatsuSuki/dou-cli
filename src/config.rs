@@ -81,6 +81,12 @@ pub const KEYS: &[Key] = &[
         help: "写入会新建标签时：ask 停下，等用户批准；allow 直接新建",
     },
     Key {
+        name: "doumail",
+        default: "off",
+        kind: Kind::OneOf(&["on", "off"]),
+        help: "是否允许读豆邮。读一段对话会把它标为已读",
+    },
+    Key {
         name: "plan_dir",
         default: "",
         kind: Kind::Directory,
@@ -186,6 +192,10 @@ impl Config {
 
     pub fn date_policy(&self) -> Result<DatePolicy> {
         Ok(DatePolicy::parse(self.get("on_date_change")?))
+    }
+
+    pub fn may_read_mail(&self) -> Result<bool> {
+        Ok(self.get("doumail")? == "on")
     }
 
     pub fn request_interval(&self) -> Result<std::time::Duration> {

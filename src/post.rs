@@ -170,6 +170,9 @@ pub struct Post {
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub about: String,
     pub created_at: String,
+    /// 最后回复的时间，只有小组的帖子列表给出。
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub active_at: String,
     pub likes: u64,
     pub replies: u64,
     /// 豆瓣给出的摘要，可能为空。
@@ -190,6 +193,7 @@ impl Post {
             author: Author::default(),
             about: String::new(),
             created_at: String::new(),
+            active_at: String::new(),
             likes: 0,
             replies: 0,
             excerpt: String::new(),
@@ -222,6 +226,15 @@ impl Post {
         }
         self.likes = self.likes.max(other.likes);
         self.replies = self.replies.max(other.replies);
+    }
+
+    /// 最近一次有新内容的时间：有回复时是最后回复，否则是发表。
+    pub fn updated_at(&self) -> &str {
+        if self.active_at.is_empty() {
+            &self.created_at
+        } else {
+            &self.active_at
+        }
     }
 
     /// 没有标题的广播用正文开头代替。
@@ -314,7 +327,7 @@ impl Query {
 }
 
 /// 比对时忽略大小写和空白。
-fn normalize(text: &str) -> String {
+pub fn normalize(text: &str) -> String {
     text.chars()
         .filter(|c| !c.is_whitespace() && *c != '\u{200b}')
         .flat_map(char::to_lowercase)
@@ -424,13 +437,18 @@ pub fn rank(found: &mut [Found], sort: Sort) {
     }
 }
 
-/// 一条回复。
+/// 一条回复，或作品的一条短评。
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Comment {
+    #[serde(default)]
+    pub id: String,
     pub author: Author,
     pub created_at: String,
     pub text: String,
     pub likes: u64,
+    /// 短评附带的评分，1 到 5。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rating: Option<u8>,
     /// 回复的是谁。
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub reply_to: String,

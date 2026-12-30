@@ -37,6 +37,11 @@ struct Site {
     doulists: Vec<FakeDoulist>,
     /// 小组页面上的三个列表（publish、reply、likes）里各有哪些帖子。
     my_topics: BTreeMap<&'static str, Vec<&'static str>>,
+    /// 首页动态，新的在前，每页两条。
+    feed: Vec<String>,
+    notices_read: bool,
+    /// 读过几页粉丝。
+    follower_pages: usize,
     /// GitHub 上的最新版本：版本号、程序内容、校验文件。
     release: Option<(&'static str, String, String)>,
 }
@@ -326,7 +331,7 @@ fn respond(
             Some(("Location", "https://www.douban.com/people/42/".into())),
         );
     }
-    if path == "/" {
+    if path == "/" && !query.contains_key("p") {
         return (200, json!({}), Some(("Set-Cookie", "ck=CK; path=/".into())));
     }
     if is_post {
@@ -379,6 +384,9 @@ fn respond(
         return reply;
     }
     if let Some(reply) = respond_community(site, path, query) {
+        return reply;
+    }
+    if let Some(reply) = respond_lists(site, path, query) {
         return reply;
     }
     if let Some(name) = path.strip_prefix("/people/42/") {
@@ -806,6 +814,142 @@ fn respond_community(
             "/people/77/statuses" => html(String::new()),
             _ => None,
         },
+    }
+}
+
+/// 人、小组、榜单、动态、提醒和豆邮。
+fn respond_lists(site: &mut Site, path: &str, query: &BTreeMap<String, String>) -> Option<Reply> {
+    let start: usize = query.get("start").map_or(0, |s| s.parse().unwrap());
+    let json = |value: Value| Some((200, value, None));
+    let html = |text: String| Some((200, Value::String(text), None));
+    let contact = |id: usize| {
+        format!(
+            "<dl class=\"obu\" ><dt><a href=\"https://www.douban.com/people/u{id}/\"><img></a></dt>\
+             <dd><a href=\"https://www.douban.com/people/u{id}/\">用户{id}</a></dd></dl>"
+        )
+    };
+    let listed = |id: &str, kind: &str, title: &str| {
+        json!({
+            "id": id, "type": kind, "title": title, "card": "subject",
+            "card_subtitle": "某作者 / 2010 / 某出版社", "rating": {"value": 9.0, "count": 5},
+        })
+    };
+    let topic = |id: &str, active: &str| {
+        json!({
+            "url": format!("https://www.douban.com/group/topic/{id}/?_spm_id=QUJD"), "title": format!("帖子{id}"),
+            "author": {"id": "77", "name": "某人"}, "create_time": "2026-01-01 00:00:00",
+            "update_time": format!("{active}.063634"), "comments_count": 3, "is_ad": id == "66",
+        })
+    };
+    match path {
+        "/" => {
+            let page: usize = query["p"].parse().unwrap();
+            let blocks = site.feed.iter().skip((page - 1) * 2).take(2);
+            html(blocks.cloned().collect())
+        }
+        "/people/77/rev_contacts" => {
+            site.follower_pages += 1;
+            let next = format!("<link rel=\"next\" href=\"?start={}\"/>", start + 45);
+            let people: String = (start..start + 45).map(contact).collect();
+            html(format!("<h1>关注某人的人(9000)</h1>{next}{people}"))
+        }
+        "/contacts/list" => html(
+            "<h1>我关注的人(1)</h1><li id=\"u77\"><a href=\"https://www.douban.com/people/someone/\"></a>\
+             <h3><a href=\"https://www.douban.com/people/someone/\">某人</a></h3><span class=\"loc\">常居：合肥</span></li>"
+                .into(),
+        ),
+        "/group/people/77/joins" => html(
+            "<div class=\"title\"> <a title=\"别的小组\" href=\"https://www.douban.com/group/98/\">…</a></div>".into(),
+        ),
+        "/group/" => html(
+            "<table><tr class=\"pl\"><td><a href=\"https://www.douban.com/group/topic/61/?_spm_id=QUJD\" title=\"新帖\">…</a></td>\
+             <td class=\"td-reply\">5回复</td><td class=\"td-time\" title=\"2026-12-30 16:45:20.06\"></td>\
+             <td class=\"td-group\"><a href=\"x\">读书&amp;写作</a></td></tr></table>"
+                .into(),
+        ),
+        "/notification/" => {
+            let class = if site.notices_read { "" } else { "unread" };
+            site.notices_read = true;
+            html(format!(
+                "<div id=\"reply_notify_2\" class=\"item-req {class}\"><div class=\"content\">\
+                 <a href=\"https://www.douban.com/people/77/\">某人</a> 赞了 <a href=\"https://www.douban.com/note/20/\">日记</a></div></div>\
+                 <div id=\"reply_notify_1\" class=\"item-req \"><div class=\"content\">旧的</div></div>"
+            ))
+        }
+        "/doumail/" => html(
+            "<div class=\"doumail-list\"><li><div class=\"title\"><span class=\"time\">2026-12-17</span>\
+             <span class=\"from\">某人</span><p><a href=\"https://www.douban.com/doumail/77/\">你好…</a></p></div></li></div>"
+                .into(),
+        ),
+        "/doumail/77/" => html(
+            ["你好", "在吗"]
+                .iter()
+                .map(|text| {
+                    format!(
+                        "<div class=\"split-line\"><i>2026-12-17</i></div><div class=\"chat\"><span class=\"time\">16:05</span>\
+                         <div class=\"content\"><div class=\"sender\"><a href=\"https://www.douban.com/people/77/\">某人</a></div>\
+                         <p>{text}</p></div><div class=\"operations\"></div></div>"
+                    )
+                })
+                .collect(),
+        ),
+        _ => {
+            let rest = path.strip_prefix("/rexxar/api/v2/")?;
+            match rest.split('/').collect::<Vec<_>>()[..] {
+                ["group", "98"] => json(json!({"id": "98", "name": "别的小组", "desc": "介绍", "member_count": 12,
+                    "owner": {"id": "77", "name": "某人"}})),
+                ["group", "98", "topics"] => json(json!({
+                    "total": 900,
+                    "topics": [topic("63", "2026-12-30 10:00:00"), topic("66", "2026-12-30 09:00:00"),
+                        topic("62", "2026-12-29 10:00:00")],
+                })),
+                ["doulist", "50001"] => Some((403, json!({"msg": "doulist_owner_permission"}), None)),
+                ["user", "77", "interests"] => {
+                    let is_wanted = |kind: &str, status: &str| query["type"] == kind && query["status"] == status;
+                    let theirs = |id: &str, title: &str, date: &str, rating: Value| {
+                        json!({
+                            "comment": "对方的短评", "create_time": format!("{date} 08:00:00"), "tags": [],
+                            "rating": rating, "is_private": false, "status": query["status"],
+                            "subject": {"id": id, "type": query["type"], "title": title, "author": ["某作者"]},
+                        })
+                    };
+                    let found = if is_wanted("book", "done") {
+                        vec![
+                            theirs("9", "没标记过的书", "2026-02-02", json!({"value": 3})),
+                            theirs("4", "活着", "2026-01-01", json!({"value": 5})),
+                        ]
+                    } else if is_wanted("music", "mark") {
+                        vec![theirs("800", "某专辑", "2026-01-15", Value::Null)]
+                    } else {
+                        Vec::new()
+                    };
+                    json(json!({"total": found.len(), "interests": found}))
+                }
+                ["movie", "modules"] => json(json!({"modules": [{"data": {"boards": [{"collection": {
+                    "id": "movie_top250", "name": "豆瓣电影 Top250", "subject_count": 250,
+                    "uri": "douban://douban.com/subject_collection/movie_top250",
+                }}]}}]})),
+                [_, "modules"] => json(json!({"modules": []})),
+                ["subject_collection", "movie_top250", "items"] => json(json!({
+                    "total": 2,
+                    "subject_collection_items": [listed("9", "book", "没标记过的书"), listed("4", "book", "活着")],
+                })),
+                ["book", "4", "recommendations"] => json(json!([listed("9", "book", "没标记过的书")])),
+                ["book", "recommend"] if start > 0 => json(json!({"items": []})),
+                ["book", "recommend"] => json(json!({"items": [
+                    {"card": "ad", "type": "ad", "id": "0"}, listed("9", "book", "没标记过的书"),
+                    {"card": "playlist", "type": "playlist", "id": "5", "title": "豆列"},
+                ]})),
+                ["book", "4", "interests"] => json(json!({
+                    "total": 70,
+                    "interests": if start > 0 { vec![] } else { vec![json!({
+                        "id": "1", "comment": "写得真好", "create_time": "2020-01-01 00:00:00", "vote_count": 8,
+                        "rating": {"value": 4}, "user": {"id": "77", "name": "某人"},
+                    })] },
+                })),
+                _ => None,
+            }
+        }
     }
 }
 
@@ -2454,7 +2598,8 @@ fn what_an_object_holds_is_listed_and_exported_the_same_way() {
     let notes = w.ok(&["list", "日记", "--of", SOMEONE, "--sort", "time"]);
     assert_eq!(ids_in(&notes["posts"]), ["20", "21"]);
     let (_, all) = w.run(&["list", "社区", "--of", SOMEONE]);
-    assert_eq!(ids_in(&all["data"]["posts"]), ["20", "21", "40"]);
+    // 几种文章放在一起时，新的在前。
+    assert_eq!(ids_in(&all["data"]["posts"]), ["40", "20", "21"]);
     assert!(all["notices"].to_string().contains("没有包括帖子"), "{all}");
     let reviews = w.ok(&["list", "--of", "4"]);
     assert_eq!(ids_in(&reviews["posts"]), ["30"]);
@@ -2591,4 +2736,220 @@ fn own_doulists_are_changed_only_with_consent() {
     let (code, _) = w.run(&["remove", "4", "--from", "50002", "--apply"]);
     assert_ne!(code, 0);
     assert_eq!(w.posts().len(), written);
+}
+
+/// 动态里的一条广播；`body` 是时间之前的部分。
+fn update(id: &str, time: &str, action: &str, body: &str) -> String {
+    format!(
+        "<div class=\"new-status status-wrapper\" data-sid=\"{id}\" data-uid=\"77\">\
+         <div class=\"hd\" data-status-url=\"https://www.douban.com/people/77/status/{id}/?_spm_id=QUJD\">\
+         <a href=\"https://www.douban.com/people/someone/\" onclick=\"x\" class=\"lnk-people\">某人</a> {action}</div>{body}\
+         <span class=\"created_at\" title=\"{time}\"></span></div>"
+    )
+}
+
+#[test]
+fn updates_are_listed_with_what_is_new_since_last_time() {
+    let w = world_with_articles();
+    let mark = "<div class=\"block-subject\"><div class=\"title\"><a>某书</a></div><span class=\"allstar35\"></span><strong>7.4</strong></div></div>";
+    let rated = format!(
+        "<blockquote><span class=\"rating-stars\">&#9733;&#9733;&#9733;&#9733;&#9734;</span> <p>不错</p></blockquote>{mark}"
+    );
+    let share =
+        "<blockquote>值得看</blockquote><div class=\"title\"><a>某篇文章</a></div><p>原文</p>";
+    let said = "<blockquote class=quote-clamp><p>今天很好</p></blockquote>";
+    w.site.lock().unwrap().feed = vec![
+        update("3", "2026-12-30 12:00:00", "读过", &rated),
+        update("2", "2026-12-30 11:00:00", "转发：", share),
+        update("1", "2026-12-30 10:00:00", "说：", said),
+    ];
+    let headings = |data: &Value| -> Vec<String> {
+        let posts = data["posts"].as_array().unwrap().iter();
+        let title = |p: &Value| format!("{}|{}", p["title"], p["excerpt"]).replace('"', "");
+        posts.map(title).collect()
+    };
+    let (_, first) = w.run(&["list", "动态", "--new"]);
+    assert!(first["notices"].to_string().contains("第一次"), "{first}");
+    assert_eq!(
+        headings(&first["data"]),
+        [
+            "读过《某书》，4 星|不错",
+            "转发：某篇文章|值得看",
+            "|今天很好"
+        ]
+    );
+    assert_eq!(first["data"]["posts"][0]["author"]["name"], "某人");
+
+    assert_eq!(w.ok(&["list", "动态", "--new"])["returned"], 0);
+    let newer = |id, time| update(id, time, "说：", said);
+    let mut feed = vec![
+        newer("6", "2026-12-30 15:00:00"),
+        newer("5", "2026-12-30 14:00:00"),
+        newer("4", "2026-12-30 13:00:00"),
+    ];
+    w.site.lock().unwrap().feed.splice(0..0, feed.drain(..));
+    // 新的有几条就列几条，会一直翻到上次看到的地方。
+    let new = w.ok(&["list", "动态", "--new"]);
+    assert_eq!(ids_in(&new["posts"]), ["6", "5", "4"]);
+    let again = w.ok(&["list", "动态", "--limit", "1"]);
+    assert_eq!(
+        (&again["posts"][0]["new"], &again["more"]),
+        (&json!(false), &json!(true))
+    );
+
+    // 小组按最后回复的时间算，广告不要。
+    let topics = w.ok(&["list", "--of", OTHER_GROUP]);
+    assert_eq!(ids_in(&topics["posts"]), ["63", "62"]);
+    assert_eq!(topics["posts"][0]["active_at"], "2026-12-30 10:00:00");
+    let topics = w.ok(&["list", "小组动态"]);
+    assert_eq!(topics["posts"][0]["about"], "读书&写作");
+    assert_eq!(topics["posts"][0]["created_at"], "");
+
+    let notices = w.ok(&["list", "提醒", "--new"]);
+    let notice = &notices["notifications"][0];
+    assert_eq!(
+        (&notice["text"], &notice["url"]),
+        (
+            &json!("某人 赞了 日记"),
+            &json!("https://www.douban.com/note/20/")
+        )
+    );
+    assert_eq!(w.ok(&["list", "提醒", "--new"])["returned"], 0);
+    assert_eq!(w.ok(&["list", "提醒"])["returned"], 2);
+    w.fails(&["list", "豆列", "--new"], 2, "invalid_input");
+    w.fails(&["list", "日记", "--new"], 2, "invalid_input");
+}
+
+#[test]
+fn mail_is_read_only_after_the_user_turns_it_on() {
+    let w = world_with_articles();
+    w.fails(&["list", "豆邮"], 6, "disabled");
+    w.fails(&["list", "豆邮", "--of", SOMEONE], 6, "disabled");
+    w.ok(&["config", "set", "doumail", "on"]);
+    let all = w.ok(&["list", "豆邮"]);
+    assert_eq!(all["conversations"][0]["from"]["name"], "某人");
+    let with = all["conversations"][0]["url"].as_str().unwrap();
+    let mails = w.ok(&["list", "豆邮", "--of", with]);
+    assert_eq!(mails["mails"][0]["text"], "在吗");
+    assert_eq!(mails["mails"][1]["time"], "2026-12-17 16:05");
+}
+
+#[test]
+fn people_and_groups_are_listed_a_few_at_a_time() {
+    let w = world_with_doulists();
+    let followers = w.ok(&["list", "粉丝", "--of", SOMEONE]);
+    assert_eq!(
+        (&followers["returned"], &followers["total"]),
+        (&json!(20), &json!(9000))
+    );
+    assert_eq!(w.site.lock().unwrap().follower_pages, 1);
+    let next = w.ok(&[
+        "list", "粉丝", "--of", SOMEONE, "--offset", "44", "--limit", "2",
+    ]);
+    assert_eq!(ids_in(&next["people"]), ["u44", "u45"]);
+    let mine = w.ok(&["list", "关注"]);
+    assert_eq!(mine["people"][0]["location"], "合肥");
+    let groups = w.ok(&["list", "小组", "--of", SOMEONE]);
+    assert_eq!(groups["groups"][0]["url"], OTHER_GROUP);
+    assert_eq!(w.ok(&["list", "小组"])["groups"][0]["name"], "读书&写作");
+
+    assert_eq!(w.ok(&["show", SOMEONE])["person"]["name"], "某人");
+    assert_eq!(w.ok(&["show", OTHER_GROUP])["group"]["members"], 12);
+    // 非公开的豆列只能从网页看。
+    let doulist = w.ok(&["show", "待读"]);
+    assert_eq!(
+        (&doulist["doulist"]["private"], &doulist["doulist"]["items"]),
+        (&json!(true), &json!(4))
+    );
+}
+
+#[test]
+fn records_of_others_are_compared_with_mine_and_never_kept() {
+    let w = world_with_articles();
+    let theirs = w.ok(&["list", "--of", SOMEONE]);
+    assert_eq!(ids_in(&theirs["records"]), ["9", "800", "4"]);
+    assert_eq!(theirs["records"][0]["comment"], "对方的短评");
+    assert_eq!(theirs["records"][0]["mine"], Value::Null);
+    assert_eq!(theirs["records"][2]["mine"]["comment"], "好");
+    let best = w.ok(&[
+        "list",
+        "--of",
+        SOMEONE,
+        "--kind",
+        "图书",
+        "--min-rating",
+        "5",
+    ]);
+    assert_eq!(ids_in(&best["records"]), ["4"]);
+    let sorted = w.ok(&["list", "--of", SOMEONE, "--sort", "rating", "--limit", "1"]);
+    assert_eq!(
+        (ids_in(&sorted["records"]), &sorted["more"]),
+        (vec!["4"], &json!(true))
+    );
+    let stats = w.ok(&["stats", "--of", SOMEONE, "--by", "rating"]);
+    assert_eq!(
+        (&stats["records"], &stats["average_rating"]),
+        (&json!(3), &json!(4.0))
+    );
+    assert_eq!(w.ok(&["list"])["total"], 4, "别人的记录不进本地库");
+
+    // 清单用来改自己的记录，对方怎么评的写在备注里。
+    w.ok(&[
+        "export", "--of", SOMEONE, "--kind", "图书", "-o", "plan.csv",
+    ]);
+    let text = std::fs::read_to_string(w.path("plan.csv")).unwrap();
+    assert!(
+        text.contains("某人：读过，3 星，短评“对方的短评”"),
+        "{text}"
+    );
+    w.plan(&fill_status(&text, &["9"]));
+    w.ok(&["import", "plan.csv", "--apply"]);
+    assert_eq!(
+        (
+            w.live("9")["comment"].as_str(),
+            w.live("4")["comment"].as_str()
+        ),
+        (Some(""), Some("好"))
+    );
+}
+
+#[test]
+fn works_and_comments_that_douban_offers_are_listed() {
+    let w = world_with_articles();
+    let charts = w.ok(&["list", "榜单"]);
+    assert_eq!(charts["charts"][0]["items"], 250);
+    let link = charts["charts"][0]["url"].as_str().unwrap();
+    for name in ["电影top250", link] {
+        let works = w.ok(&["list", "--of", name]);
+        assert_eq!(ids_in(&works["works"]), ["9", "4"]);
+        assert_eq!(works["works"][1]["record"]["status"], "done");
+    }
+    w.ok(&["export", "--of", "电影Top250", "-o", "plan.csv"]);
+    let similar = w.ok(&["list", "相似", "--of", "4"]);
+    assert_eq!(similar["works"][0]["creators"], json!(["某作者"]));
+    let recommended = w.ok(&["list", "推荐", "--limit", "5"]);
+    assert_eq!(ids_in(&recommended["works"]), ["9"], "广告和豆列不要");
+    let reviews = w.ok(&["list", "短评", "--of", "4"]);
+    assert_eq!(
+        (&reviews["short_reviews"][0]["rating"], &reviews["total"]),
+        (&json!(4), &json!(70))
+    );
+    let replies = w.ok(&["list", "--of", "https://www.douban.com/note/20/"]);
+    assert_eq!(replies["replies"][1]["reply_to"], "读者");
+
+    for args in [
+        &["list", "相似"][..],
+        &["list", "推荐", "--kind", "音乐"],
+        &["list", "动态", "--of", SOMEONE],
+        &["list", "短评", "--of", SOMEONE],
+        &["list", "--of", "没有的榜单"],
+        &["list", "--of", "电影Top250", "--sort", "time"],
+        &["list", "粉丝", "--kind", "图书"],
+        &["export", "粉丝"],
+        &["show", "电影Top250"],
+        &["search", "康德", "--of", "电影Top250"],
+        &["stats", "--of", "4"],
+    ] {
+        w.fails(args, 2, "invalid_input");
+    }
 }

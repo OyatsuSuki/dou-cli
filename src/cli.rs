@@ -5,6 +5,7 @@ use dou_cli::error::{Error, Result};
 use dou_cli::model::WorkKind;
 use dou_cli::post::PostKind;
 use dou_cli::stats::Dimension;
+use std::ops::Range;
 use std::path::PathBuf;
 
 /// 管理豆瓣上的图书、影视、音乐和游戏记录。默认输出 JSON；修改类命令默认只预览，加 --apply 才写入。
@@ -22,12 +23,15 @@ pub struct Cli {
 pub enum Command {
     /// 在豆瓣上查找作品，或查找小组帖子、日记、评论和广播
     Search(SearchArgs),
-    /// 查看一个作品的信息和你的记录，或文章的全文
+    /// 查看一个作品的信息和你的记录、文章的全文，或人、小组、豆列的介绍
     Show(ShowArgs),
     /// 列出一个对象里的东西；什么都不写时，是你自己的记录
     List(ListArgs),
-    /// 统计本地记录：各年读过、看过多少，评分分布，常见的作者和导演等
+    /// 统计记录：各年读过、看过多少，评分分布，常见的作者和导演等
     Stats {
+        /// 谁的记录：主页链接。省略时是你自己；别人的要先读完全部记录，可以用 --kind 和 --status 缩小范围
+        #[arg(long)]
+        of: Option<String>,
         #[command(flatten)]
         filter: FilterArgs,
         /// 按什么统计，可重复；省略时显示概览。creator 是作者、导演、音乐人或开发商，genre 是豆瓣标注的题材，common-tag 是其他用户常用的标签
@@ -86,7 +90,7 @@ pub enum Command {
         #[command(flatten)]
         write: WriteArgs,
     },
-    /// 导出 list 能列出的东西。记录和豆列里的作品存成可以填写的修改清单（.xlsx 或 .csv），记录还能备份成 .json；
+    /// 导出 list 能列出的作品和文章。作品存成可以填写的修改清单（.xlsx 或 .csv），记录还能备份成 .json；
     /// 文章存成表格，或每篇一个 Markdown 文件
     Export {
         #[command(flatten)]
@@ -166,19 +170,28 @@ pub enum What {
     /// 标记过的作品（人）
     #[value(name = "记录", alias = "records")]
     Records,
-    /// 收着的作品和文章（豆列）
+    /// 收着的作品和文章（豆列），上榜的作品（榜单）
     #[value(name = "条目", alias = "items")]
     Items,
     /// 创建的和关注的豆列（人）
     #[value(name = "豆列", alias = "doulists")]
     Doulists,
+    /// 关注的人（人）
+    #[value(name = "关注", alias = "following")]
+    Following,
+    /// 关注这个人的人（人）
+    #[value(name = "粉丝", alias = "followers")]
+    Followers,
+    /// 加入的小组（人）
+    #[value(name = "小组", alias = "groups")]
+    Groups,
     /// 用过的和批准过的标签（只限自己）
     #[value(name = "标签", alias = "tags")]
     Tags,
     /// 帖子、日记、评论和广播一起（人）
     #[value(name = "社区", alias = "community")]
     Community,
-    /// 发过的小组帖子（只限自己）
+    /// 发过的小组帖子（只限自己），或小组里的帖子（小组），最近有回复的在前
     #[value(name = "帖子", alias = "topics")]
     Topics,
     /// 日记（人）
@@ -196,6 +209,33 @@ pub enum What {
     /// 回复过的小组帖子（只限自己）
     #[value(name = "回复过", alias = "replied")]
     Replied,
+    /// 关注的人最近发的、标记的和转发的（只限自己）
+    #[value(name = "动态", alias = "feed")]
+    Feed,
+    /// 加入的所有小组里的帖子，最近有回复的在前（只限自己）
+    #[value(name = "小组动态", alias = "group-feed")]
+    GroupFeed,
+    /// 谁赞了、回复了你等（只限自己）。读一次，豆瓣就会把提醒都标为已读
+    #[value(name = "提醒", alias = "notifications")]
+    Notifications,
+    /// 和谁有对话；写了 --of <人> 时，是和那个人的对话。要先打开配置项 doumail
+    #[value(name = "豆邮", alias = "mail")]
+    Mail,
+    /// 热门短评（作品）
+    #[value(name = "短评", alias = "comments")]
+    ShortReviews,
+    /// 豆瓣认为相似的作品（作品，游戏没有）
+    #[value(name = "相似", alias = "similar")]
+    Similar,
+    /// 回复（文章）
+    #[value(name = "回复", alias = "replies")]
+    Replies,
+    /// 豆瓣现有的榜单（不用写 --of）
+    #[value(name = "榜单", alias = "charts")]
+    Charts,
+    /// 豆瓣按你的记录推荐的作品（只限自己）；--kind 写图书、电影或剧集，省略时是图书
+    #[value(name = "推荐", alias = "recommended")]
+    Recommended,
 }
 
 /// 收着文章的地方。
@@ -214,9 +254,10 @@ pub enum Place {
 
 #[derive(Args)]
 pub struct RangeArgs {
-    /// 哪一种东西。省略时，人是记录，豆列是条目，作品是评论
+    /// 哪一种东西。省略时，人是记录，小组是帖子，豆列和榜单是条目，作品是评论，文章是回复
     pub what: Option<What>,
-    /// 谁的、哪个的：主页链接、作品 ID 或链接、豆列链接，或者你的豆列的名字。省略时是你自己
+    /// 谁的、哪个的：人、作品、小组、豆列、榜单或文章的链接，作品也可以写 ID，
+    /// 你的豆列、加入的小组和榜单还可以写名字。省略时是你自己
     #[arg(long)]
     pub of: Option<String>,
 }
@@ -233,26 +274,38 @@ pub struct ListArgs {
     /// 跳过前面多少条
     #[arg(long, default_value_t = 0)]
     pub offset: usize,
-    /// 最多返回多少条
-    #[arg(long, default_value_t = 50)]
-    pub limit: usize,
-    /// 返回全部
+    /// 最多返回多少条。自己的记录、标签和豆列默认 50，其他要边翻页边读的默认 20
+    #[arg(long)]
+    pub limit: Option<usize>,
+    /// 返回全部。粉丝、热门小组的帖子等可能有上万条
     #[arg(long, conflicts_with_all = ["limit", "offset"])]
     pub all: bool,
+    /// 只要上次看过之后新增的，用于动态、小组动态、小组的帖子和提醒
+    #[arg(long, conflicts_with_all = ["limit", "offset", "all"])]
+    pub new: bool,
     /// 记录附上简介、丛书、常用标签和按规则匹配的标签；先用 dou sync --details 收集
     #[arg(long)]
     pub details: bool,
 }
 
 impl ListArgs {
-    /// 要显示的那一页。
+    /// 从已经读全的内容里取出要显示的那一页。
     pub fn page<'a, T>(&self, items: &'a [T]) -> &'a [T] {
-        if self.all {
-            return items;
-        }
         let start = self.offset.min(items.len());
-        let end = start.saturating_add(self.limit).min(items.len());
+        let end = self.end(50).min(items.len());
         &items[start..end]
+    }
+
+    /// 要翻页读的内容里，显示第几条到第几条。
+    pub fn window(&self) -> Range<usize> {
+        self.offset..self.end(20)
+    }
+
+    fn end(&self, default: usize) -> usize {
+        if self.all {
+            return usize::MAX;
+        }
+        self.offset.saturating_add(self.limit.unwrap_or(default))
     }
 }
 
@@ -321,7 +374,8 @@ pub enum ConfigCommand {
 
 #[derive(Args)]
 pub struct ShowArgs {
-    /// 作品 ID、ISBN 或豆瓣链接。文章用搜索结果里的完整链接，可以写多个；链接里有问号，要加引号
+    /// 作品 ID、ISBN 或豆瓣链接，人、小组或豆列的链接，“我”，或者你的豆列、加入的小组的名字。
+    /// 文章用搜索结果里的完整链接，可以写多个；链接里有问号，要加引号
     #[arg(required = true)]
     pub targets: Vec<String>,
     /// 附上豆瓣返回的原始记录和标记表单，用于排查问题

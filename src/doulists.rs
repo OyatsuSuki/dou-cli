@@ -376,7 +376,7 @@ impl App {
         }
     }
 
-    fn marked(&self) -> Result<BTreeMap<String, Record>> {
+    pub fn marked(&self) -> Result<BTreeMap<String, Record>> {
         let records = self.store()?.records()?.into_iter();
         Ok(records.map(|r| (r.id.clone(), r)).collect())
     }

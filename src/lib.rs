@@ -1,13 +1,16 @@
 pub mod apply;
+pub mod charts;
 pub mod community;
 pub mod config;
 pub mod douban;
 pub mod doulist;
 pub mod error;
 pub mod html;
+pub mod inbox;
 pub mod login;
 pub mod model;
 pub mod paths;
+pub mod people;
 pub mod plan;
 pub mod post;
 pub mod session;
