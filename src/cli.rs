@@ -604,9 +604,9 @@ impl KindArgs {
 pub struct FilterArgs {
     #[command(flatten)]
     pub kinds: KindArgs,
-    /// wish、doing、done 适用于所有类型；想读、看过、在玩 等只包括对应的类型
-    #[arg(long)]
-    pub status: Option<String>,
+    /// wish、doing、done 适用于所有类型；想读、看过、在玩 等只包括对应的类型。可重复或用逗号分隔，省略时为全部
+    #[arg(long, value_delimiter = ',')]
+    pub status: Vec<String>,
     /// 有这个标签的
     #[arg(long)]
     pub tag: Option<String>,
