@@ -122,7 +122,9 @@ impl Douban {
         let found: Value = match self.api(&format!("doulist/{id}"), None) {
             Ok(found) => found,
             Err(Error::Api { status: 403, .. }) => return Ok(None),
-            Err(Error::Api { status: 400 | 404, .. }) => {
+            Err(Error::Api {
+                status: 400 | 404, ..
+            }) => {
                 return Err(Error::Invalid(format!("没有找到豆列 {id}")));
             }
             Err(e) => return Err(e),
