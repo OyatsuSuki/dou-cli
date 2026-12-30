@@ -408,7 +408,8 @@ fn wish_books_become_read_with_their_own_edits() {
     let second = w.live("2");
     assert_eq!(
         (&second["comment"], &second["tags"]),
-        (&json!("朋友推荐"), &json!(["科幻", "小说"]))
+        (&json!(""), &json!(["科幻", "小说"])),
+        "想读时的短评留在时间线里，不带到读过"
     );
     assert_eq!(w.live("3")["status"], "mark");
     assert!(
@@ -469,7 +470,7 @@ fn status_changes_stop_until_the_user_decides_about_dates() {
         w.live("1")["comment"],
         "重读仍有收获, 推荐 （想读于 2012-03-04，读过于 2013-05）"
     );
-    assert_eq!(w.live("2")["comment"], "朋友推荐 （想读于 2015-06-07）");
+    assert_eq!(w.live("2")["comment"], "（想读于 2015-06-07）");
 
     // 没有改变状态的修改不需要做决定。
     w.ok(&["config", "set", "on_date_change", "ask"]);
@@ -616,6 +617,20 @@ fn editing_one_field_of_one_book_keeps_the_rest() {
         (&live["comment"], &live["tags"]),
         (&json!("好"), &json!(["小说"]))
     );
+}
+
+#[test]
+fn old_comment_follows_a_status_change_only_when_asked() {
+    let args = ["set", "2", "--status", "done", "--on-date-change", "accept"];
+    let comment = |w: &World, extra: &[&str]| {
+        w.ok(&[&args, extra].concat())["rows"][0]["after"]["comment"].clone()
+    };
+    let w = World::new();
+    assert_eq!(comment(&w, &[]), "");
+    assert_eq!(comment(&w, &["--keep-comment"]), "朋友推荐");
+    assert_eq!(comment(&w, &["--comment", "读完了"]), "读完了");
+    w.ok(&["config", "set", "comment_on_status_change", "keep"]);
+    assert_eq!(comment(&w, &[]), "朋友推荐");
 }
 
 #[test]

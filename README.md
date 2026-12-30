@@ -39,12 +39,16 @@ dou plan run books.csv --apply                   # 写入豆瓣
 
 ### 标记日期
 
-改变状态后，豆瓣可能把标记日期改成今天。因此首次执行会停下，请你选择：
+改变状态后，豆瓣会把标记日期改成当天，不能指定；原来的状态和日期保留在豆瓣 App 的标记历史里。首次执行会停下，请你选择：
 
-- `accept`：接受新日期。原日期留在本地，可用 `dou history` 查看。
-- `comment`：把原日期附在短评末尾，例如“（想读于 2015-06-07）”。
+- `accept`：接受新日期。原日期也可以用 `dou history` 查看。
+- `comment`：另外把原日期附在短评末尾，例如“（想读于 2015-06-07）”。
 
 加 `--on-date-change accept` 只对本次生效；`dou config set on_date_change accept` 长期生效。
+
+### 短评
+
+标记历史里每个状态各有自己的短评。改状态时没填 `new_comment`，新状态的短评就为空，旧短评留在原来的状态下。想把旧短评带过去，加 `--keep-comment`，或把 `comment_on_status_change` 设为 `keep`。
 
 ## 其他命令
 
@@ -72,6 +76,7 @@ dou inspect 2567698                              # 查看豆瓣返回的原始�
 | `write_delete` | `preview` | `dou delete` |
 | `broadcast` | `false` | 修改时是否发广播；单次可用 `--broadcast`、`--no-broadcast` |
 | `on_date_change` | `ask` | 见“标记日期” |
+| `comment_on_status_change` | `separate` | 见“短评” |
 | `request_interval_ms` | `1000` | 两次请求的最短间隔 |
 
 `deny` 防的是 agent 误操作；能运行 `dou config set` 的程序也能改掉它。

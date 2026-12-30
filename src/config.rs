@@ -42,7 +42,13 @@ pub const KEYS: &[Key] = &[
         name: "on_date_change",
         default: "ask",
         allowed: &["ask", "accept", "comment"],
-        help: "改状态可能改变豆瓣的标记日期：ask 停下询问，accept 接受新日期，comment 把原日期附在短评末尾",
+        help: "改状态会把豆瓣的标记日期改成当天：ask 停下询问，accept 接受新日期，comment 把原日期附在短评末尾",
+    },
+    Key {
+        name: "comment_on_status_change",
+        default: "separate",
+        allowed: &["separate", "keep"],
+        help: "改状态且没有填写新短评时：separate 新状态的短评为空，旧短评留在标记历史里；keep 把旧短评带到新状态",
     },
     Key {
         name: "request_interval_ms",
@@ -126,6 +132,10 @@ impl Config {
 
     pub fn broadcast(&self) -> Result<bool> {
         Ok(self.get("broadcast")? == "true")
+    }
+
+    pub fn keep_comment(&self) -> Result<bool> {
+        Ok(self.get("comment_on_status_change")? == "keep")
     }
 
     pub fn date_policy(&self) -> Result<DatePolicy> {

@@ -1,6 +1,6 @@
 use clap::{Args, Parser, Subcommand};
 use comfy_table::Table;
-use dou_cli::apply::{Change, Engine, Outcome, Report, Target};
+use dou_cli::apply::{Change, Effects, Engine, Outcome, Report, Target};
 use dou_cli::config::{Config, DatePolicy, KEYS, WriteMode};
 use dou_cli::douban::{Douban, PAGE_SIZE};
 use dou_cli::error::{Error, Result, invalid};
@@ -17,6 +17,13 @@ use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 const KIND: WorkKind = WorkKind::Book;
+
+/// 删除和撤销按指定内容写入，不附带其他行为。
+const EXACT: Effects = Effects {
+    date_policy: DatePolicy::Accept,
+    broadcast: false,
+    keep_comment: true,
+};
 
 /// 豆瓣图书记录管理。默认输出 JSON；修改类命令默认只预览，加 --apply 才写入。
 #[derive(Parser)]
@@ -208,6 +215,9 @@ struct EffectArgs {
     /// 本次怎样处理标记日期变化
     #[arg(long, value_parser = ["ask", "accept", "comment"])]
     on_date_change: Option<String>,
+    /// 本次改状态时，把旧短评带到新状态
+    #[arg(long)]
+    keep_comment: bool,
 }
 
 struct Output {
@@ -332,13 +342,7 @@ fn run(command: Command) -> Result<Output> {
         Command::Delete { id, write } => {
             plan::check_id(&id)?;
             let change = exact_change(&id, "", None, None);
-            app.write_live(
-                "write_delete",
-                vec![change],
-                &write,
-                DatePolicy::Accept,
-                false,
-            )
+            app.write_live("write_delete", vec![change], &write, EXACT)
         }
         Command::Undo { batch, write } => app.undo(&batch, &write),
         Command::History { batch, id, limit } => {
@@ -541,8 +545,8 @@ impl App {
             };
             change.expect_rev.get_or_insert_with(|| local.state.rev());
         }
-        let (policy, broadcast) = self.effects(effects)?;
-        self.write("write_batch", changes, write, policy, broadcast, false)
+        let effects = self.effects(effects)?;
+        self.write("write_batch", changes, write, effects, false)
     }
 
     fn set(
@@ -572,8 +576,8 @@ impl App {
             target: Target::Patch(patch),
             read_date,
         };
-        let (policy, broadcast) = self.effects(effects)?;
-        self.write_live("write_single", vec![change], write, policy, broadcast)
+        let effects = self.effects(effects)?;
+        self.write_live("write_single", vec![change], write, effects)
     }
 
     fn undo(&self, batch: &str, write: &WriteArgs) -> Result<Output> {
@@ -606,26 +610,21 @@ impl App {
                 "撤销这个批次需要删除记录，而配置项 write_delete 为 deny".into(),
             ));
         }
-        let mut out = self.write(
-            "write_batch",
-            changes,
-            write,
-            DatePolicy::Accept,
-            false,
-            false,
-        )?;
+        let mut out = self.write("write_batch", changes, write, EXACT, false)?;
         out.notices
             .push("撤销能恢复状态、评分、短评、标签和可见性，但不保证恢复豆瓣上的标记日期".into());
         Ok(out)
     }
 
-    fn effects(&self, args: &EffectArgs) -> Result<(DatePolicy, bool)> {
-        let policy = match &args.on_date_change {
-            Some(text) => DatePolicy::parse(text),
-            None => self.config.date_policy()?,
-        };
-        let broadcast = args.broadcast || (!args.no_broadcast && self.config.broadcast()?);
-        Ok((policy, broadcast))
+    fn effects(&self, args: &EffectArgs) -> Result<Effects> {
+        Ok(Effects {
+            date_policy: match &args.on_date_change {
+                Some(text) => DatePolicy::parse(text),
+                None => self.config.date_policy()?,
+            },
+            broadcast: args.broadcast || (!args.no_broadcast && self.config.broadcast()?),
+            keep_comment: args.keep_comment || self.config.keep_comment()?,
+        })
     }
 
     /// 预览时读取豆瓣上的现状，用于不依赖本地库的单本命令。
@@ -634,10 +633,9 @@ impl App {
         key: &str,
         changes: Vec<Change>,
         args: &WriteArgs,
-        policy: DatePolicy,
-        broadcast: bool,
+        effects: Effects,
     ) -> Result<Output> {
-        self.write(key, changes, args, policy, broadcast, true)
+        self.write(key, changes, args, effects, true)
     }
 
     fn write(
@@ -645,8 +643,7 @@ impl App {
         key: &str,
         changes: Vec<Change>,
         args: &WriteArgs,
-        date_policy: DatePolicy,
-        broadcast: bool,
+        effects: Effects,
         live_preview: bool,
     ) -> Result<Output> {
         let mode = self.config.write_mode(key)?;
@@ -671,8 +668,7 @@ impl App {
         let mut engine = Engine {
             douban: &douban,
             store: &mut store,
-            date_policy,
-            broadcast,
+            effects,
         };
         let preview = engine.preview(&changes, |change| {
             if live_preview {

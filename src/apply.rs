@@ -93,11 +93,19 @@ enum Step {
     Skip(Outcome),
 }
 
+/// 写入时附带行为的选择。
+#[derive(Debug, Clone, Copy)]
+pub struct Effects {
+    pub date_policy: DatePolicy,
+    pub broadcast: bool,
+    /// 改变状态时，是否把旧状态的短评带到新状态。
+    pub keep_comment: bool,
+}
+
 pub struct Engine<'a> {
     pub douban: &'a Douban,
     pub store: &'a mut Store,
-    pub date_policy: DatePolicy,
-    pub broadcast: bool,
+    pub effects: Effects,
 }
 
 impl Engine<'_> {
@@ -127,7 +135,7 @@ impl Engine<'_> {
         Ok(Report {
             applied: false,
             batch: None,
-            broadcast: self.broadcast,
+            broadcast: self.effects.broadcast,
             rows,
             stopped: None,
             stop_error: None,
@@ -136,7 +144,7 @@ impl Engine<'_> {
 
     /// 改状态可能改变标记日期；用户还没决定怎么处理时，在写任何一条之前停下。
     pub fn check_date_policy(&self, preview: &Report, changes: &[Change]) -> Result<()> {
-        if self.date_policy != DatePolicy::Ask {
+        if self.effects.date_policy != DatePolicy::Ask {
             return Ok(());
         }
         let affected = preview
@@ -153,8 +161,8 @@ impl Engine<'_> {
             return Ok(());
         }
         Err(Error::DateDecision(format!(
-            "有 {affected} 条记录会改变状态，豆瓣可能把它们的标记日期改成今天，且无法改回。尚未写入任何内容，请由用户选择：\
-             accept 接受新日期（原日期留在本地，可用 dou history 查看）；comment 把原日期附在短评末尾。\
+            "有 {affected} 条记录会改变状态，豆瓣会把它们的标记日期改成今天，且无法改回；原来的状态和日期仍在豆瓣 App 的标记历史里。\
+             尚未写入任何内容，请由用户选择：accept 接受新日期；comment 另外把原日期附在短评末尾。\
              只对本次生效：加 --on-date-change <选项>；长期生效：dou config set on_date_change <选项>"
         )))
     }
@@ -164,7 +172,7 @@ impl Engine<'_> {
         let mut report = Report {
             applied: true,
             batch: None,
-            broadcast: self.broadcast,
+            broadcast: self.effects.broadcast,
             rows: Vec::new(),
             stopped: None,
             stop_error: None,
@@ -227,7 +235,7 @@ impl Engine<'_> {
         })?;
 
         let written = match &after {
-            Some(state) => self.douban.write(kind, id, state, self.broadcast),
+            Some(state) => self.douban.write(kind, id, state, self.effects.broadcast),
             None => self.douban.delete(kind, id),
         };
         if let Err(e) = written {
@@ -308,8 +316,13 @@ impl Engine<'_> {
         if read_date.is_some() && after.status != Status::Done {
             return Err(Error::Invalid("只有状态是“读过”时才能填写读过日期".into()));
         }
-        if self.date_policy == DatePolicy::Comment
-            && let Some(before) = before.filter(|b| b.status != after.status)
+        let old = before.filter(|b| b.status != after.status);
+        // 豆瓣的时间线里每个状态各有短评，旧短评留在旧状态下。
+        if old.is_some() && patch.comment.is_none() && !self.effects.keep_comment {
+            after.comment.clear();
+        }
+        if self.effects.date_policy == DatePolicy::Comment
+            && let Some(before) = old
             && let Some(marked) = marked_at.and_then(|t| t.get(..10))
         {
             let read = read_date
