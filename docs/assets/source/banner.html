@@ -1,0 +1,64 @@
+<!doctype html>
+<meta charset="utf-8">
+<style>
+  :root { --ink: #17251f; --soft: #5d6b64; --line: #8a968f; --paper: #fff; --paper-line: #b9c3bd; --disc: #17251f; --groove: #46554d; --cover: #17251f; }
+  .dark { --ink: #eaf0ec; --soft: #a3b0a9; --line: #7f8c85; --paper: #e8eeea; --paper-line: #a9b5ae; --disc: #050807; --groove: #46554d; --cover: #2b4338; }
+  body { margin: 0; width: 1200px; height: 340px; }
+  text { font-family: "Noto Serif CJK SC"; }
+  .word { font-size: 262px; font-weight: 700; fill: var(--ink); }
+  .spine { writing-mode: vertical-rl; font-weight: 600; fill: #fff; letter-spacing: 3px; }
+</style>
+<svg width="1200" height="340" viewBox="0 46 1200 340">
+  <text class="word" x="34" y="292">d</text>
+  <g>
+    <circle cx="263" cy="216" r="76" fill="var(--disc)" stroke="var(--groove)" stroke-width="1.5"/>
+    <g fill="none" stroke="var(--groove)" stroke-width="1.5">
+      <circle cx="263" cy="216" r="67"/><circle cx="263" cy="216" r="59"/><circle cx="263" cy="216" r="51"/><circle cx="263" cy="216" r="43"/>
+    </g>
+    <circle cx="263" cy="216" r="31" fill="#d9472f"/>
+    <circle cx="263" cy="216" r="5" fill="#fff"/>
+  </g>
+  <text class="word" x="345" y="292">u</text>
+
+  <!-- 想读：还没有归类的书 -->
+  <g transform="rotate(9 640 292)">
+    <rect x="585" y="111" width="54" height="181" rx="3" fill="none" stroke="var(--line)" stroke-width="2.5" stroke-dasharray="8 6"/>
+    <text class="spine" x="612" y="136" font-size="25" style="fill: var(--soft)">变形记</text>
+  </g>
+  <!-- 读过和在读 -->
+  <rect x="672" y="76" width="62" height="216" rx="3" fill="#2a7d4f"/>
+  <path d="M672 258h62M672 267h62" stroke="#fff" stroke-opacity=".5" stroke-width="2"/>
+  <text class="spine" x="703" y="100" font-size="29">红楼梦</text>
+  <rect x="738" y="116" width="50" height="176" rx="3" fill="#2f6db5"/>
+  <path d="M752 92h15v46l-7.500-8-7.500 8z" fill="#f0b93a"/>
+  <text class="spine" x="763" y="152" font-size="22">堂吉诃德</text>
+  <rect x="792" y="146" width="42" height="146" rx="3" fill="#2a7d4f"/>
+  <text class="spine" x="813" y="164" font-size="19">国富论</text>
+
+  <!-- 影片 -->
+  <rect x="854" y="122" width="118" height="170" rx="4" fill="#f0b93a"/>
+  <circle cx="913" cy="196" r="34" fill="#d9472f"/>
+  <path d="M854 212h118v76a4 4 0 0 1-4 4h-110a4 4 0 0 1-4-4z" fill="var(--cover)"/>
+  <text x="913" y="262" text-anchor="middle" font-size="22" font-weight="600" fill="#fff">东京物语</text>
+
+  <!-- 游戏卡带 -->
+  <path d="M990 184a5 5 0 0 1 5-5h72a5 5 0 0 1 5 5v108h-82z" fill="#76857d"/>
+  <path d="M1003 187v8M1012 187v8M1050 187v8M1059 187v8" stroke="#17251f" stroke-opacity=".45" stroke-width="3"/>
+  <rect x="999" y="205" width="64" height="66" rx="3" fill="#17251f"/>
+  <g stroke="#17251f" stroke-width="1.500">
+    <path d="M1007 251h12v12h-12zM1019 251h12v12h-12zM1019 239h12v12h-12zM1031 251h12v12h-12z" fill="#f0b93a"/>
+    <path d="M1043 251h12v12h-12zM1043 239h12v12h-12zM1043 227h12v12h-12z" fill="#5b9be0"/>
+    <path d="M1019 212h12v12h-12zM1031 212h12v12h-12z" fill="#e4624c"/>
+  </g>
+
+  <!-- 日记 -->
+  <path d="M1090 136h52l24 24v132h-76z" fill="var(--paper)" stroke="var(--ink)" stroke-width="2.500" stroke-linejoin="round"/>
+  <path d="M1142 136v24h24" fill="none" stroke="var(--ink)" stroke-width="2.500" stroke-linejoin="round"/>
+  <text x="1102" y="192" font-size="21" font-weight="700" fill="#17251f">日记</text>
+  <path d="M1102 212h52M1102 228h52M1102 244h52M1102 260h30" stroke="var(--paper-line)" stroke-width="3" stroke-linecap="round"/>
+
+  <rect x="34" y="291" width="1132" height="7" rx="1" fill="var(--ink)"/>
+  <text x="34" y="354" font-size="34" font-weight="700" fill="var(--ink)">在终端里用豆瓣</text>
+  <text x="1166" y="353" text-anchor="end" font-size="24" font-weight="500" fill="var(--soft)">标记、查找、阅读和发表，让 AI 替你做也可以</text>
+</svg>
+<script>if (location.hash === "#dark") document.documentElement.classList.add("dark")</script>

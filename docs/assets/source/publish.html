@@ -1,0 +1,61 @@
+<!doctype html>
+<meta charset="utf-8">
+<style>
+  body { margin: 0; width: 1200px; height: 610px; display: flex; font: 17px/1.75 "Noto Sans CJK SC"; color: #17251f; }
+  .file, .post { box-sizing: border-box; height: 594px; margin-top: 8px; padding: 26px 32px; }
+  .file { margin-left: 8px; width: 560px; background: #17251f; color: #dfe7e2; border-radius: 6px 0 0 6px; }
+  .file pre { margin: 0; font: 16px/1.72 "Noto Sans Mono CJK SC"; }
+  .file i { font-style: normal; color: #f0b93a; }
+  .post { width: 624px; background: #fff; border: 1px solid #b4beb8; border-left: 0; border-radius: 0 6px 6px 0; }
+  h1 { margin: 0 0 12px; font-size: 25px; line-height: 1.4; }
+  h3 { margin: 12px 0 2px; font-size: 18px; }
+  p { margin: 0 0 9px; white-space: pre-wrap; }
+  ul { margin: 0 0 9px; padding-left: 22px; }
+  li { white-space: pre-wrap; }
+  figure { margin: 4px 0 12px; text-align: center; font-size: 14px; color: #5d6b64; }
+  svg { display: block; width: 560px; height: 92px; margin-bottom: 4px; }
+</style>
+<div class="file"><pre><i>#</i> 重读《国富论》
+
+开头那句<i>**</i>“劳动分工”<i>**</i>，几乎人人会背<i>[^1]</i>。
+
+<i>![</i>一枚针要经过十八道工序<i>](</i>针.png<i>)</i>
+
+<i>1.</i> 先读第一篇
+   <i>-</i> 分工
+   <i>-</i> 货币的起源
+<i>2.</i> 再读第四篇
+
+<i>|</i> 译本 <i>|</i> 译者 <i>|</i> 出版社 <i>|</i>
+<i>|---|---|---|</i>
+<i>|</i> 国富论 <i>|</i> 郭大力、王亚南 <i>|</i> 商务印书馆 <i>|</i>
+
+需求弹性写作 <i>$</i>\epsilon_p \ge 1<i>$</i>。
+
+<i>[^1]:</i> 见第一篇第一章。</pre></div>
+<div class="post">
+  <h1>重读《国富论》</h1>
+  <p>开头那句<b>“劳动分工”</b>，几乎人人会背[1]。</p>
+  <figure>
+    <svg viewBox="0 0 560 92"><rect width="560" height="92" fill="#f0b93a"/>
+      <g id="pins" stroke="#17251f" stroke-width="3" stroke-linecap="round"></g></svg>
+    一枚针要经过十八道工序
+  </figure>
+  <p>1. 先读第一篇
+　　• 分工
+　　• 货币的起源
+2. 再读第四篇</p>
+  <ul><li>国富论
+译者：郭大力、王亚南
+出版社：商务印书馆</li></ul>
+  <p>需求弹性写作 ϵₚ ≥ 1。</p>
+  <h3>注释</h3>
+  <p>[1] 见第一篇第一章。</p>
+</div>
+<script>
+  // 十八枚针，对应十八道工序。
+  document.querySelector("#pins").innerHTML = Array.from({ length: 18 }, (_, i) => {
+    const x = 42 + i * 28;
+    return `<path d="M${x} 26V72"/><circle cx="${x}" cy="22" r="5" fill="#d9472f" stroke="none"/>`;
+  }).join("");
+</script>

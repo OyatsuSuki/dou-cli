@@ -1,0 +1,36 @@
+<!doctype html>
+<meta charset="utf-8">
+<style>
+  body { margin: 0; width: 1200px; height: 502px; font: 17px/1 "Noto Sans CJK SC"; color: #17251f; }
+  .sheet { position: relative; margin: 8px; border: 1px solid #b4beb8; border-radius: 6px; overflow: hidden; background: #fff; height: 484px; }
+  table { border-collapse: collapse; table-layout: fixed; width: 1184px; }
+  td, th { height: 43px; padding: 0 12px; border: 1px solid #dbe1dd; text-align: left; white-space: nowrap; font-weight: 400; }
+  tr > :first-child { border-left: 0; }
+  tr:first-child > * { border-top: 0; }
+  .old th { background: #eef1ef; font-weight: 600; }
+  .old th.new { background: #f8d57e; }
+  .read td { background: #cfe8d8; }
+  .reading td { background: #cfe0f5; }
+  .c { text-align: center; }
+  .menu { position: absolute; left: 423px; top: 307px; width: 126px; border: 2px solid #2a7d4f; background: #fff; }
+  .menu div { height: 42px; line-height: 42px; padding: 0 12px; }
+  .menu div:first-child { text-align: right; font-size: 12px; color: #5d6b64; border-bottom: 1px solid #b4beb8; }
+  .menu .on { background: #2a7d4f; color: #fff; }
+</style>
+<div class="sheet">
+  <table>
+    <colgroup><col style="width:140px"><col style="width:150px"><col style="width:134px"><col style="width:128px"><col style="width:88px"><col style="width:216px"><col style="width:156px"><col style="width:92px"><col style="width:78px"></colgroup>
+    <tr class="old"><th>书名</th><th>作者</th><th>标记日期</th><th class=new>新状态</th><th class=new>新评分</th><th class=new>新短评</th><th class=new>新标签</th><th class=new>读过日期</th><th class=new>发广播</th></tr>
+    <tr><td>变形记</td><td>卡夫卡</td><td>2018-02-08</td><td></td><td></td><td></td><td></td><td></td><td class=c>☐</td></tr>
+    <tr class="read"><td>瓦尔登湖</td><td>梭罗</td><td>2017-03-13</td><td>读过</td><td>5</td><td>湖边两年，胜过许多年</td><td></td><td>2013-05</td><td class=c>☑</td></tr>
+    <tr><td>傲慢与偏见</td><td>简·奥斯汀</td><td>2013-06-19</td><td></td><td></td><td></td><td></td><td></td><td class=c>☐</td></tr>
+    <tr class="reading"><td>战争与和平</td><td>列夫·托尔斯泰</td><td>2012-09-07</td><td>在读</td><td></td><td></td><td></td><td></td><td class=c>☐</td></tr>
+    <tr class="read"><td>红楼梦</td><td>曹雪芹</td><td>2012-02-27</td><td>读过</td><td>5</td><td></td><td>古典文学 重读</td><td></td><td class=c>☐</td></tr>
+    <tr class="read"><td>物种起源</td><td>达尔文</td><td>2012-02-14</td><td>读过</td><td>4</td><td></td><td></td><td></td><td class=c>☐</td></tr>
+    <tr><td>神曲</td><td>但丁</td><td>2011-11-23</td><td></td><td></td><td></td><td></td><td></td><td class=c>☐</td></tr>
+    <tr><td>悉达多</td><td>黑塞</td><td>2011-02-08</td><td></td><td></td><td></td><td></td><td></td><td class=c>☐</td></tr>
+    <tr><td>堂吉诃德</td><td>塞万提斯</td><td>2010-09-15</td><td></td><td></td><td></td><td></td><td></td><td class=c>☐</td></tr>
+    <tr><td>理想国</td><td>柏拉图</td><td>2010-05-02</td><td></td><td></td><td></td><td></td><td></td><td class=c>☐</td></tr>
+  </table>
+  <div class="menu"><div>▼</div><div>想读</div><div>在读</div><div class="on">读过</div></div>
+</div>
