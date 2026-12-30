@@ -1,0 +1,13 @@
+# 单独运行：排不到机器时不影响发布。
+name: macOS arm64
+on:
+  push:
+    branches: [main]
+permissions:
+  contents: read
+jobs:
+  test:
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v7
+      - run: cargo test --locked

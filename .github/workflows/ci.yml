@@ -15,7 +15,8 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, macos-latest, windows-latest]
+        # GitHub 的 macOS arm64 机器经常不够用，会卡住发布，所以这里用 Intel 机器。
+        os: [ubuntu-latest, macos-26-intel, windows-latest]
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v7
@@ -58,8 +59,8 @@ jobs:
         include:
           - { os: ubuntu-latest, target: x86_64-unknown-linux-musl, asset: dou-linux-x86_64 }
           - { os: ubuntu-24.04-arm, target: aarch64-unknown-linux-musl, asset: dou-linux-aarch64 }
-          - { os: macos-latest, target: aarch64-apple-darwin, asset: dou-macos-aarch64 }
-          - { os: macos-latest, target: x86_64-apple-darwin, asset: dou-macos-x86_64 }
+          - { os: macos-26-intel, target: aarch64-apple-darwin, asset: dou-macos-aarch64 }
+          - { os: macos-26-intel, target: x86_64-apple-darwin, asset: dou-macos-x86_64 }
           - { os: windows-latest, target: x86_64-pc-windows-msvc, asset: dou-windows-x86_64.exe }
     runs-on: ${{ matrix.os }}
     steps:
@@ -76,7 +77,10 @@ jobs:
           built=target/${{ matrix.target }}/release/dou
           [ -f "$built" ] || built="$built.exe"
           mkdir dist && cp "$built" "dist/${{ matrix.asset }}"
-          "dist/${{ matrix.asset }}" --version
+          # Intel 机器运行不了 Apple 芯片的程序。
+          if [ "${{ matrix.target }}" != aarch64-apple-darwin ]; then
+            "dist/${{ matrix.asset }}" --version
+          fi
       - uses: actions/upload-artifact@v7
         with:
           name: ${{ matrix.asset }}
@@ -108,7 +112,7 @@ jobs:
       matrix:
         include:
           - { os: ubuntu-latest, asset: dou-linux-x86_64 }
-          - { os: macos-latest, asset: dou-macos-aarch64 }
+          - { os: macos-26-intel, asset: dou-macos-x86_64 }
           - { os: windows-latest, asset: dou-windows-x86_64.exe }
     runs-on: ${{ matrix.os }}
     steps:
