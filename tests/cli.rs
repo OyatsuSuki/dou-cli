@@ -1,7 +1,7 @@
 //! 用本机的模拟豆瓣运行真正的 dou 程序，检查用户能观察到的结果。
 
 use serde_json::{Value, json};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
 use std::process::Command;
 use std::sync::{Arc, Mutex};
@@ -40,6 +40,16 @@ struct Site {
     /// 首页动态，新的在前，每页两条。
     feed: Vec<String>,
     notices_read: bool,
+    /// 关注、加入或赞过的：接口里的路径，例如 user/77、note/20。
+    on: BTreeSet<String>,
+    /// 申请过加入的小组和理由。
+    requests: BTreeMap<String, String>,
+    /// 接受赞和关注，却不生效。
+    ignores_actions: bool,
+    /// 用户的回复：ID、内容和回复的是哪一条。
+    replies: Vec<(String, String, Option<String>)>,
+    /// 用户发出的豆邮。
+    mails: Vec<String>,
     /// 读过几页粉丝。
     follower_pages: usize,
     /// GitHub 上的最新版本：版本号、程序内容、校验文件。
@@ -351,6 +361,9 @@ fn respond(
             work["interest"] = Value::Null;
             return (200, json!({"r": 0, "html": ""}), None);
         }
+        if let Some(reply) = change_standing(site, path, &form) {
+            return reply;
+        }
         if let Some(rest) = path.strip_prefix("/j/doulist/") {
             return (200, change_doulist(site, rest, &form), None);
         }
@@ -379,6 +392,9 @@ fn respond(
             "create_time": date,
         });
         return (200, record.clone(), None);
+    }
+    if let Some(reply) = respond_standing(site, path, query) {
+        return reply;
     }
     if let Some(reply) = respond_doulists(site, path, query) {
         return reply;
@@ -543,6 +559,118 @@ fn respond(
         json!({"msg": "not_found", "code": 404, "localized_message": "要访问的内容不存在"}),
         None,
     )
+}
+
+/// 关注、赞、回复和豆邮。地址不认识时返回 `None`。
+fn change_standing(site: &mut Site, path: &str, form: &BTreeMap<String, String>) -> Option<Reply> {
+    let ok = Some((200, json!({"r": 0, "result": true}), None));
+    let mut turn = |key: String, on: bool| {
+        if site.ignores_actions {
+        } else if on {
+            site.on.insert(key);
+        } else {
+            site.on.remove(&key);
+        }
+    };
+    let get = |name: &str| form.get(name).cloned().unwrap_or_default();
+    match path {
+        "/j/contact/addcontact" => turn(format!("user/{}", get("people")), true),
+        "/j/contact/removecontact" => turn(format!("user/{}", get("people")), false),
+        "/j/doulist/decollect" => turn(format!("doulist/{}", get("dl_id")), false),
+        "/j/comment/1/vote" => turn("vote/1".into(), true),
+        "/j/doumail/send" => {
+            assert_eq!(form["to"], "77");
+            if form["m_text"].contains("广告") {
+                return Some((200, json!({"error": "内容不合适"}), None));
+            }
+            site.mails.push(form["m_text"].clone());
+        }
+        _ => {
+            let rest = path.strip_prefix("/rexxar/api/v2/")?;
+            let (key, action) = rest.rsplit_once('/')?;
+            match action {
+                "react" => turn(key.into(), form["reaction_type"] == "1"),
+                "join" if form["type"] == "request_join" => {
+                    site.requests.insert(key.into(), get("reason"));
+                }
+                "join" => turn(key.into(), form["type"] == "join"),
+                "create_comment" => {
+                    let id = (900 + site.replies.len()).to_string();
+                    let to = form.get("ref_cid").cloned();
+                    site.replies.push((id.clone(), form["text"].clone(), to));
+                    return Some((200, json!({"id": id}), None));
+                }
+                "delete_comment" => site.replies.retain(|r| r.0 != form["comment_id"]),
+                _ => return None,
+            }
+        }
+    }
+    ok
+}
+
+/// 我和人、小组、豆列、回复的关系。不带 ck 读取时，豆瓣当作没有登录。
+fn respond_standing(
+    site: &mut Site,
+    path: &str,
+    query: &BTreeMap<String, String>,
+) -> Option<Reply> {
+    let json = |value: Value| Some((200, value, None));
+    if let Some(id) = path.strip_prefix("/doulist/")
+        && query.get("collect").is_some_and(|c| c == "yes")
+    {
+        assert_eq!(query["ck"], "CK");
+        site.on
+            .insert(format!("doulist/{}", id.trim_end_matches('/')));
+        return Some((
+            302,
+            json!({}),
+            Some(("Location", "https://www.douban.com/doulist/".into())),
+        ));
+    }
+    let rest = path.strip_prefix("/rexxar/api/v2/")?;
+    let is_known = query.get("ck").is_some_and(|ck| ck == "CK");
+    let is_on = |key: &str| is_known && site.on.contains(key);
+    match rest.split('/').collect::<Vec<_>>()[..] {
+        ["user", "77" | "someone"] => {
+            json(json!({"id": "77", "name": "某人", "followed": is_on("user/77")}))
+        }
+        ["group", id @ ("97" | "98")] => {
+            let role = match () {
+                () if is_on(rest) => 1001,
+                () if site.requests.contains_key(rest) => 1005,
+                () => 1000,
+            };
+            let (name, join_type) = if id == "97" {
+                ("要审核的小组", "R")
+            } else {
+                ("别的小组", "A")
+            };
+            json(
+                json!({"id": id, "name": name, "desc": "介绍", "member_count": 12, "member_role": role,
+                "join_type": join_type, "owner": {"id": "77", "name": "某人"}}),
+            )
+        }
+        ["group", _, "allow_join"] => json(json!({"approve_join_apply": ""})),
+        ["doulist", "50003"] => json(
+            json!({"title": "某人的书单", "owner": {"id": "77", "name": "某人"},
+            "is_follow": is_on(rest)}),
+        ),
+        [.., id, "allow_comment"] => json(json!({"allow_comment": id != "21"})),
+        [kind, "comment", "501"] => {
+            let is_liked = is_on(&format!("{kind}/comment/501"));
+            json(
+                json!({"comment": {"id": "501", "text": "说得好", "author": {"id": "5", "name": "读者"},
+                "reaction_type": u8::from(is_liked)}}),
+            )
+        }
+        [.., "comment", id] => match site.replies.iter().find(|r| r.0 == id) {
+            Some((id, text, _)) => json(
+                json!({"comment": {"id": id, "text": text, "author": {"id": "42", "name": "测试"}}}),
+            ),
+            None => Some((404, json!({"msg": "comment_not_found"}), None)),
+        },
+        _ => None,
+    }
 }
 
 fn change_doulist(site: &mut Site, path: &str, form: &BTreeMap<String, String>) -> Value {
@@ -736,7 +864,6 @@ fn respond_community(
             }
             json(json!({"topics": topics, "total": topics.len()}))
         }
-        ["user", "77" | "someone"] => json(json!({"id": "77", "name": "某人"})),
         ["user", user, "notes"] if query["ck"] == "CK" => {
             let notes = of("note", Some(user));
             json(json!({"notes": notes, "total": notes.len()}))
@@ -748,13 +875,15 @@ fn respond_community(
         [.., id, "comments"] if site.articles.iter().any(|a| a.1 == id) => json(json!({
             "total": 2,
             "comments": [{
-                "text": "说得好", "author": {"id": "5", "name": "读者"}, "create_time": "2026-02-01 00:00:00",
+                "id": "501", "text": "说得好", "author": {"id": "5", "name": "读者"}, "create_time": "2026-02-01 00:00:00",
                 "vote_count": 3, "ref_comment": null, "total_replies": 1,
                 "replies": [{"text": "谢谢", "author": {"id": "77", "name": "某人"}, "ref_comment": null}],
             }],
         })),
         [.., kind, id] if site.articles.iter().any(|a| a.0 == kind && a.1 == id) => {
-            let article = site.articles.iter().find(|a| a.1 == id)?.2.clone();
+            let mut article = site.articles.iter().find(|a| a.1 == id)?.2.clone();
+            let is_liked = site.on.iter().any(|on| on.ends_with(&format!("{kind}/{id}")));
+            article["reaction_type"] = json!(u8::from(is_liked));
             // 较新的帖子只有带着来源标记才能打开。
             let source = str(&article["url"]).split_once("_spm_id=").map(|s| s.1.to_string());
             if source.as_ref() != query.get("_spm_id") {
@@ -882,8 +1011,8 @@ fn respond_lists(site: &mut Site, path: &str, query: &BTreeMap<String, String>) 
                 .into(),
         ),
         "/doumail/77/" => html(
-            ["你好", "在吗"]
-                .iter()
+            (["你好", "在吗"].iter().copied())
+                .chain(site.mails.iter().map(String::as_str))
                 .map(|text| {
                     format!(
                         "<div class=\"split-line\"><i>2026-12-17</i></div><div class=\"chat\"><span class=\"time\">16:05</span>\
@@ -896,8 +1025,6 @@ fn respond_lists(site: &mut Site, path: &str, query: &BTreeMap<String, String>) 
         _ => {
             let rest = path.strip_prefix("/rexxar/api/v2/")?;
             match rest.split('/').collect::<Vec<_>>()[..] {
-                ["group", "98"] => json(json!({"id": "98", "name": "别的小组", "desc": "介绍", "member_count": 12,
-                    "owner": {"id": "77", "name": "某人"}})),
                 ["group", "98", "topics"] => json(json!({
                     "total": 900,
                     "topics": [topic("63", "2026-12-30 10:00:00"), topic("66", "2026-12-30 09:00:00"),
@@ -943,7 +1070,7 @@ fn respond_lists(site: &mut Site, path: &str, query: &BTreeMap<String, String>) 
                 ["book", "4", "interests"] => json(json!({
                     "total": 70,
                     "interests": if start > 0 { vec![] } else { vec![json!({
-                        "id": "1", "comment": "写得真好", "create_time": "2020-01-01 00:00:00", "vote_count": 8,
+                        "id": "1", "comment": "写得真好", "create_time": "2020-01-01 00:00:00", "vote_count": 8, "is_voted": site.on.contains("vote/1"),
                         "rating": {"value": 4}, "user": {"id": "77", "name": "某人"},
                     })] },
                 })),
@@ -2678,11 +2805,6 @@ fn own_doulists_are_changed_only_with_consent() {
         items.collect::<Vec<_>>()
     };
     let entry = |id: &str, comment: &str| (id.to_string(), comment.to_string());
-    let outcomes = |data: &Value| -> Vec<String> {
-        let rows = data["rows"].as_array().unwrap().iter();
-        rows.map(|r| r["outcome"].as_str().unwrap().to_string())
-            .collect()
-    };
 
     let review = "https://book.douban.com/review/30/";
     let note = "https://www.douban.com/note/20/";
@@ -2952,4 +3074,186 @@ fn works_and_comments_that_douban_offers_are_listed() {
     ] {
         w.fails(args, 2, "invalid_input");
     }
+}
+
+const NOTE: &str = "https://www.douban.com/note/20/";
+const TOPIC: &str = "https://www.douban.com/group/topic/10/?_spm_id=QUJD";
+
+#[test]
+fn people_groups_and_doulists_can_be_followed_and_unfollowed() {
+    let w = world_with_articles();
+    let targets = [
+        SOMEONE,
+        "https://www.douban.com/group/98/",
+        "https://www.douban.com/doulist/50003/",
+    ];
+    let follow = [&["follow"][..], &targets].concat();
+    let preview = w.ok(&follow);
+    assert_eq!(outcomes(&preview), ["planned"; 3]);
+    assert_eq!(preview["rows"][2]["title"], "某人的书单");
+    assert!(w.posts().is_empty() && w.site.lock().unwrap().on.is_empty());
+
+    let done = w.ok(&[&follow[..], &["--apply"]].concat());
+    assert_eq!(outcomes(&done), ["applied"; 3]);
+    assert_eq!(w.ok(&["show", SOMEONE])["person"]["followed_by_me"], true);
+    assert_eq!(w.ok(&["show", targets[1]])["group"]["joined"], true);
+    assert_eq!(
+        outcomes(&w.ok(&[&follow[..], &["--apply"]].concat())),
+        ["unchanged"; 3]
+    );
+
+    let history = w.ok(&["history"]);
+    assert_eq!(history["total"], 3);
+    assert_eq!(history["writes"][0]["action"], "follow");
+    let undo = w.ok(&["undo", done["batch"].as_str().unwrap(), "--apply"]);
+    assert_eq!(outcomes(&undo), ["applied"; 3]);
+    assert!(w.site.lock().unwrap().on.is_empty());
+    let again = w.ok(&["follow", SOMEONE, "--cancel", "--apply"]);
+    assert_eq!(outcomes(&again), ["unchanged"]);
+}
+
+#[test]
+fn joining_a_reviewed_group_sends_a_request_with_a_reason() {
+    let w = world_with_articles();
+    let group = "https://www.douban.com/group/97/";
+    let message = w.fails(&["follow", group, "--apply"], 2, "invalid_input");
+    assert!(message.contains("--reason"), "{message}");
+    let asked = w.ok(&["follow", group, "--reason", "喜欢读书", "--apply"]);
+    assert_eq!(outcomes(&asked), ["applied"]);
+    assert_eq!(w.site.lock().unwrap().requests["group/97"], "喜欢读书");
+    let again = w.ok(&["follow", group, "--reason", "喜欢读书", "--apply"]);
+    assert_eq!(outcomes(&again), ["unchanged"], "等待通过时不重复申请");
+}
+
+#[test]
+fn articles_replies_and_short_reviews_can_be_liked() {
+    let w = world_with_articles();
+    let replies = w.ok(&["list", "回复", "--of", NOTE]);
+    let reply = replies["replies"][0]["url"].as_str().unwrap();
+    let reviews = w.ok(&["list", "短评", "--of", "4"]);
+    let review = reviews["short_reviews"][0]["url"].as_str().unwrap();
+    let all = ["like", NOTE, TOPIC, reply, review, "--apply"];
+    let done = w.ok(&all);
+    assert_eq!(outcomes(&done), ["applied"; 4], "{done:#}");
+    let on: Vec<_> = w.site.lock().unwrap().on.iter().cloned().collect();
+    assert_eq!(
+        on,
+        ["group/topic/10", "note/20", "note/comment/501", "vote/1"]
+    );
+    assert_eq!(w.ok(&["show", NOTE])["posts"][0]["liked_by_me"], true);
+
+    w.ok(&["like", NOTE, reply, "--cancel", "--apply"]);
+    assert!(!w.site.lock().unwrap().on.contains("note/20"));
+    w.fails(&["like", review, "--cancel"], 2, "invalid_input");
+    w.fails(&["like", SOMEONE], 2, "invalid_input");
+    w.fails(&["follow", NOTE], 2, "invalid_input");
+    w.fails(&["follow", "我"], 2, "invalid_input");
+    let many: Vec<_> = (1..=21)
+        .map(|n| format!("https://www.douban.com/note/{n}/"))
+        .collect();
+    let many: Vec<_> = std::iter::once("like")
+        .chain(many.iter().map(String::as_str))
+        .collect();
+    w.fails(&many, 2, "invalid_input");
+}
+
+#[test]
+fn an_action_counts_only_when_it_reads_back() {
+    let w = world_with_articles();
+    w.site.lock().unwrap().ignores_actions = true;
+    let (code, ignored) = w.run(&["like", NOTE, "--apply"]);
+    assert_eq!((code, outcomes(&ignored["data"])), (5, vec!["unverified"]));
+    w.site.lock().unwrap().ignores_actions = false;
+
+    // 回应丢了，但已经生效。
+    w.site.lock().unwrap().drop_replies = vec![Fault::SilentWrite];
+    assert_eq!(outcomes(&w.ok(&["like", NOTE, "--apply"])), ["applied"]);
+
+    // 一篇读不到不影响其余的；被要求验证时停下。
+    let gone = "https://www.douban.com/note/404/";
+    let (code, mixed) = w.run(&["like", gone, TOPIC, "--apply"]);
+    assert_eq!(code, 5);
+    assert_eq!(outcomes(&mixed["data"]), ["failed", "applied"]);
+    let written = w.posts().len();
+    w.site.lock().unwrap().block_after = Some(written);
+    let more = ["like", NOTE, TOPIC, "--cancel", "--apply"];
+    let (code, blocked) = w.run(&more);
+    assert_eq!(code, 4);
+    assert_eq!(outcomes(&blocked["data"]), ["failed", "pending"]);
+}
+
+#[test]
+fn replies_are_previewed_sent_once_and_can_be_undone() {
+    let w = world_with_articles();
+    let preview = w.ok(&["reply", NOTE, "写得好"]);
+    assert_eq!(
+        (&preview["applied"], &preview["to"]["title"]),
+        (&json!(false), &json!("康德译本比较"))
+    );
+    assert!(w.posts().is_empty());
+
+    let sent = w.ok(&["reply", NOTE, "写得好", "--apply"]);
+    assert_eq!(sent["outcome"], "applied");
+    let url = sent["reply"]["url"].as_str().unwrap();
+    assert!(url.ends_with("comment_id=900"), "{url}");
+    w.fails(&["reply", NOTE, "写得好", "--apply"], 2, "invalid_input");
+    assert_eq!(w.site.lock().unwrap().replies.len(), 1, "不重复发");
+
+    let undo = ["undo", sent["batch"].as_str().unwrap()];
+    assert_eq!(w.ok(&undo)["outcome"], "planned");
+    let undone = w.ok(&[&undo[..], &["--apply"]].concat());
+    assert_eq!(undone["outcome"], "applied");
+    assert!(w.site.lock().unwrap().replies.is_empty());
+    w.ok(&["reply", NOTE, "写得好", "--apply"]);
+
+    // 回复其中一条，内容从标准输入读。
+    let to = "https://www.douban.com/note/20/?comment_id=501";
+    let (code, nested) = w.run_with_input(&["reply", to, "-", "--apply"], "同意\n第二行\n");
+    assert_eq!(code, 0, "{nested:#}");
+    assert_eq!(nested["data"]["to"]["reply"], "读者：说得好");
+    assert_eq!(
+        w.site.lock().unwrap().replies.last().unwrap(),
+        &("901".into(), "同意\n第二行".into(), Some("501".into()))
+    );
+
+    // 不知道有没有发出去时，不再发第二遍。
+    w.site.lock().unwrap().drop_replies = vec![Fault::SilentWrite];
+    let (code, lost) = w.run(&["reply", TOPIC, "你好", "--apply"]);
+    assert_eq!((code, &lost["data"]["outcome"]), (5, &json!("unverified")));
+    w.fails(&["reply", TOPIC, "你好", "--apply"], 2, "invalid_input");
+
+    let closed = "https://www.douban.com/note/21/";
+    w.fails(&["reply", closed, "你好", "--apply"], 2, "invalid_input");
+    w.fails(&["reply", NOTE, "  "], 2, "invalid_input");
+    w.fails(&["reply", "4", "你好"], 2, "invalid_input");
+    w.ok(&["config", "set", "write_publish", "deny"]);
+    let denied = ["reply", NOTE, "再说一句", "--apply"];
+    w.fails(&denied, 6, "write_denied");
+}
+
+#[test]
+fn mail_is_answered_only_when_allowed() {
+    let w = world_with_articles();
+    let mail = ["reply", "https://www.douban.com/doumail/77/", "在的"];
+    let send = [&mail[..], &["--apply"]].concat();
+    w.fails(&send, 6, "disabled");
+    w.ok(&["config", "set", "doumail", "on"]);
+    let preview = w.ok(&mail);
+    assert_eq!(preview["to"]["last_mail"]["text"], "在吗");
+    assert!(w.posts().is_empty());
+    let sent = w.ok(&send);
+    assert_eq!(sent["outcome"], "applied");
+    assert_eq!(w.site.lock().unwrap().mails, ["在的"]);
+    let history = w.ok(&["history"]);
+    assert_eq!(history["writes"][0]["action"], "mail");
+    assert!(!history.to_string().contains("在的"), "豆邮的内容不留底");
+    let undo = ["undo", sent["batch"].as_str().unwrap(), "--apply"];
+    w.fails(&undo, 2, "invalid_input");
+    let refused = w.fails(&["reply", SOMEONE, "广告", "--apply"], 1, "douban_api");
+    assert!(refused.contains("内容不合适"), "{refused}");
+}
+
+fn outcomes(report: &Value) -> Vec<&str> {
+    let rows = report["rows"].as_array().unwrap().iter();
+    rows.map(|r| r["outcome"].as_str().unwrap()).collect()
 }

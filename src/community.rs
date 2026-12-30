@@ -4,6 +4,7 @@
 //! 小组内搜索最准但一次只搜一个小组。这里每个方法读一个入口的一页，由调用方合并。
 
 use crate::douban::{Douban, encode, text};
+use crate::engage::reply_url;
 use crate::error::{Error, Result, invalid};
 use crate::html::{between, plain, to_markdown, unescape};
 use crate::model::WorkKind;
@@ -125,8 +126,7 @@ impl Douban {
 
     pub fn user_notes(&self, user: &str, page: usize) -> Result<Batch> {
         let start = page * USER_PAGE;
-        let ck = self.ck()?;
-        let path = format!("user/{user}/notes?start={start}&count={USER_PAGE}&ck={ck}");
+        let path = format!("user/{user}/notes?start={start}&count={USER_PAGE}");
         listing(&self.api(&path, None)?, "notes", start + USER_PAGE)
     }
 
@@ -305,6 +305,9 @@ impl Douban {
             is_complete &= count(&thread["total_replies"]) <= replies.len() as u64;
             comments.extend(replies.iter().map(|r| parse_comment(r, Some(&author))));
         }
+        for comment in comments.iter_mut().filter(|c| !c.id.is_empty()) {
+            comment.url = reply_url(link, "", &comment.id);
+        }
         let more = !threads.is_empty() && total(&found) > start + COMMENT_PAGE;
         Ok((Batch::new(comments, more), is_complete))
     }
@@ -402,6 +405,7 @@ fn parse_post(item: &Value) -> Option<Post> {
     ];
     let likes = likes.iter().map(|name| count(&item[*name])).max();
     post.likes = likes.unwrap_or_default().max(number_before(&summary, "赞"));
+    post.liked_by_me = count(&item["reaction_type"]) == 1;
     post.replies = count(&item["comments_count"]).max(number_before(&summary, "回复"));
     Some(post)
 }
@@ -586,6 +590,7 @@ fn parse_comment(comment: &Value, thread_author: Option<&str>) -> Comment {
         author: parse_author(&comment["author"]),
         created_at: text(&comment["create_time"]),
         text: text(&comment["text"]),
+        url: String::new(),
         likes: count(&comment["vote_count"]),
         rating: None,
         reply_to: quoted.or(thread_author).unwrap_or_default().into(),

@@ -90,6 +90,41 @@ pub enum Command {
         #[command(flatten)]
         write: WriteArgs,
     },
+    /// 关注人、豆列，或加入小组，一次最多 20 个
+    Follow {
+        /// 人、小组或豆列的链接，可以写多个；自己加入的小组和关注的豆列可以写名字
+        #[arg(required = true)]
+        targets: Vec<String>,
+        /// 取消关注，退出小组
+        #[arg(long)]
+        cancel: bool,
+        /// 加入要审核的小组时，写给管理员的理由
+        #[arg(long, conflicts_with = "cancel")]
+        reason: Option<String>,
+        #[command(flatten)]
+        write: WriteArgs,
+    },
+    /// 赞文章和文章下的回复，或给短评投“有用”，一次最多 20 个
+    Like {
+        /// 文章的完整链接，或 dou list 回复、dou list 短评 给出的链接，可以写多个
+        #[arg(required = true)]
+        targets: Vec<String>,
+        /// 取消赞；短评的“有用”不能取消
+        #[arg(long)]
+        cancel: bool,
+        #[command(flatten)]
+        write: WriteArgs,
+    },
+    /// 回复文章、文章下的回复，或已有的豆邮对话。公开的回复不会同步到广播
+    Reply {
+        /// 文章的完整链接，或 dou list 回复 给出的链接；豆邮写对方主页的链接
+        target: String,
+        /// 内容，- 表示从标准输入读取
+        #[arg(allow_hyphen_values = true)]
+        text: String,
+        #[command(flatten)]
+        write: WriteArgs,
+    },
     /// 导出 list 能列出的作品和文章。作品存成可以填写的修改清单（.xlsx 或 .csv），记录还能备份成 .json；
     /// 文章存成表格，或每篇一个 Markdown 文件
     Export {

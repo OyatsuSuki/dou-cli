@@ -42,19 +42,25 @@ pub const KEYS: &[Key] = &[
         name: "write_single",
         default: "preview",
         kind: WRITE,
-        help: "新增或修改一条（dou set、dou new、dou add）：deny 禁止写入，preview 只预览、加 --apply 才写入，apply 直接写入",
+        help: "新增或修改一条（dou set、dou new、dou add、dou follow、dou like）：deny 禁止写入，preview 只预览、加 --apply 才写入，apply 直接写入",
     },
     Key {
         name: "write_batch",
         default: "preview",
         kind: WRITE,
-        help: "一次写入多条（dou import、dou undo、写了多个的 dou set 和 dou add），取值含义同上",
+        help: "一次写入多条（dou import、dou undo，以及写了多个的上述命令），取值含义同上",
     },
     Key {
         name: "write_delete",
         default: "preview",
         kind: WRITE,
-        help: "删除记录（dou delete），或从豆列移除（dou remove），取值含义同上",
+        help: "删除记录（dou delete）、从豆列移除（dou remove），或撤销自己的回复，取值含义同上",
+    },
+    Key {
+        name: "write_publish",
+        default: "preview",
+        kind: WRITE,
+        help: "以你的名义说话：回复文章和豆邮（dou reply），取值含义同上",
     },
     Key {
         name: "broadcast",
@@ -84,7 +90,7 @@ pub const KEYS: &[Key] = &[
         name: "doumail",
         default: "off",
         kind: Kind::OneOf(&["on", "off"]),
-        help: "是否允许读豆邮。读一段对话会把它标为已读",
+        help: "是否允许读和回复豆邮。读一段对话会把它标为已读",
     },
     Key {
         name: "plan_dir",

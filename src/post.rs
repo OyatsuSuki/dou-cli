@@ -108,14 +108,18 @@ impl PostLink {
         })
     }
 
-    /// 移动接口里的路径，不含参数。
-    pub fn api_path(&self) -> String {
-        let section = if self.is_topic {
+    /// 移动接口里这类文章所在的部分。
+    pub(crate) fn section(&self) -> &'static str {
+        if self.is_topic {
             "group/topic"
         } else {
             self.kind.as_str()
-        };
-        format!("{section}/{}", self.id)
+        }
+    }
+
+    /// 移动接口里的路径，不含参数。
+    pub fn api_path(&self) -> String {
+        format!("{}/{}", self.section(), self.id)
     }
 
     pub fn api_query(&self) -> String {
@@ -174,6 +178,9 @@ pub struct Post {
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub active_at: String,
     pub likes: u64,
+    /// 我赞过。只有读全文时才知道，不知道时不写。
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub liked_by_me: bool,
     pub replies: u64,
     /// 豆瓣给出的摘要，可能为空。
     pub excerpt: String,
@@ -195,6 +202,7 @@ impl Post {
             created_at: String::new(),
             active_at: String::new(),
             likes: 0,
+            liked_by_me: false,
             replies: 0,
             excerpt: String::new(),
             doulists: Vec::new(),
@@ -442,6 +450,9 @@ pub fn rank(found: &mut [Found], sort: Sort) {
 pub struct Comment {
     #[serde(default)]
     pub id: String,
+    /// 指向这一条，可以交给 `dou like` 和 `dou reply`。
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub url: String,
     pub author: Author,
     pub created_at: String,
     pub text: String,

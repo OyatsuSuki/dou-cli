@@ -207,6 +207,26 @@ dou list 推荐 --kind 电影 --table                      # 豆瓣按你的记�
 
 有几点限制来自豆瓣：标签、动态、提醒、喜欢过和回复过的帖子只有本人能看；热门短评只能翻到前几百条；音乐和游戏没有推荐；小组动态不写作者和发表时间。
 
+## 关注、赞和回复
+
+```bash
+dou follow 对方主页的链接                               # 预览；小组、豆列也写链接，可以一次写几个
+dou follow 对方主页的链接 --apply                       # 加 --apply 才执行
+dou follow 小组的链接 --reason '想和大家一起读书' --apply # 要审核的小组，附上申请理由
+dou follow 对方主页的链接 --cancel --apply              # 取消关注，退出小组同理
+
+dou like '文章的链接' --apply                          # 帖子、日记、评论、广播，加 --cancel 取消
+dou list 回复 --of '文章的链接' --table                # 每条回复都有自己的链接，短评也是
+dou like '回复的链接' --apply
+
+dou reply '文章的链接' '写得真好' --apply              # 公开回复；写某条回复的链接，就是回复那一条
+dou reply 对方主页的链接 '好的，谢谢' --apply           # 回复豆邮，要先打开豆邮
+```
+
+关注和赞做完会读回来核对，一次最多 20 个。回复一次只发一条，不会同步到广播；同一处已经发过同样的内容时不会再发。这些操作都记在 `dou history` 里，用 `dou undo` 撤销，撤销回复就是把它删掉。
+
+对方可能立刻收到通知，撤销也收不回通知。豆邮发出后不能撤回，给短评投的“有用”不能取消。豆邮只能回复已有的对话。遇到验证码、入组答题，dou 会停下来，请你到网页上完成。
+
 ## 用标签归类
 
 豆瓣没有现成的学科分类，但每本书都有其他用户常用的标签、简介和丛书信息。dou 用这些线索给出候选，由你决定用哪些标签，再批量写回去。
@@ -262,7 +282,10 @@ dou stats --status 看过 --by year --by creator     # 只看影视的某几项
 | | `dou delete <作品>…` | 删除记录 |
 | | `dou new 豆列 <名字>` | 新建豆列 |
 | | `dou add <内容>… --to <豆列>`、`dou remove <内容>… --from <豆列>` | 放进豆列、从豆列移除 |
-| | `dou export [什么] [--of 对象]` | 导出 `list` 能列出的作品和文章：作品存成修改清单，文章存成表格或 Markdown；`-o backup.json` 备份记录 |
+| 互动 | `dou follow <人、小组或豆列>…` | 关注，或加入小组；`--cancel` 取消 |
+| | `dou like <文章、回复或短评>…` | 赞；`--cancel` 取消 |
+| | `dou reply <文章、回复或人> <内容>` | 公开回复，或回复豆邮；内容写 `-` 从标准输入读 |
+| 清单和历史 | `dou export [什么] [--of 对象]` | 导出 `list` 能列出的作品和文章：作品存成修改清单，文章存成表格或 Markdown；`-o backup.json` 备份记录 |
 | | `dou import <清单>` | 读回清单，预览或写入 |
 | | `dou history`、`dou undo <批次号>` | 写入历史和撤销 |
 | 标签表 | `dou tag export`、`import`、`assign` | 申请、批准标签，按标签归类 |
@@ -326,21 +349,22 @@ dou config set auto_update off         # 不检查
 
 | 名称 | 默认值 | 说明 |
 |---|---|---|
-| `write_single` | `preview` | 只写了一项的 `dou set`、`dou add`，以及 `dou new`：`deny` 禁止写入，`preview` 默认只预览，`apply` 直接写入 |
-| `write_batch` | `preview` | `dou import`、`dou undo`，以及写了多项的 `dou set`、`dou add`，取值同上 |
-| `write_delete` | `preview` | `dou delete` 和 `dou remove`，取值同上 |
+| `write_single` | `preview` | 只写了一项的 `dou set`、`dou add`，`dou follow`、`dou like`，以及 `dou new`：`deny` 禁止写入，`preview` 默认只预览，`apply` 直接写入 |
+| `write_batch` | `preview` | `dou import`、`dou undo`，以及写了多项的上述命令，取值同上 |
+| `write_delete` | `preview` | `dou delete`、`dou remove` 和撤销回复，取值同上 |
+| `write_publish` | `preview` | `dou reply`，包括豆邮，取值同上 |
 | `broadcast` | `false` | 修改时是否发广播 |
 | `on_date_change` | `ask` | 标记日期会改变时：`ask` 停下询问，`accept` 接受，`comment` 附在短评末尾 |
 | `comment_on_status_change` | `separate` | 改状态时旧短评：`separate` 留在旧状态，`keep` 沿用 |
 | `new_tags` | `ask` | 写入会新建标签时：`ask` 停下等你同意，`allow` 直接新建 |
-| `doumail` | `off` | 是否允许读豆邮，`on` 为允许 |
+| `doumail` | `off` | 是否允许读和回复豆邮，`on` 为允许 |
 | `plan_dir` | 数据目录下的 `plans` | 清单默认存放的目录 |
 | `auto_update` | `on` | `on` 自动更新，`notify` 只提示，`off` 不检查 |
 | `request_interval_ms` | `1000` | 两次请求的最短间隔，单位毫秒 |
 
 ## 数据和隐私
 
-你的记录和读过全文的文章保存在本机的 SQLite 数据库里，动态、提醒、豆邮和别人的记录不保存。dou 只与豆瓣通信，另外会访问 GitHub 检查更新，不向其他地方发送数据。它不读取浏览器里的 Cookie；无法扫码时可以用 `dou login --cookie` 自己粘贴。
+你的记录和读过全文的文章保存在本机的 SQLite 数据库里，动态、提醒、豆邮和别人的记录不保存。你用 dou 发的回复会留在写入历史里，豆邮只记发给了谁。dou 只与豆瓣通信，另外会访问 GitHub 检查更新，不向其他地方发送数据。它不读取浏览器里的 Cookie；无法扫码时可以用 `dou login --cookie` 自己粘贴。
 
 Linux 上，配置和登录信息在 `~/.config/dou/`，数据库和清单在 `~/.local/share/dou/`，其他系统使用各自的标准目录。设置环境变量 `DOU_HOME` 可以把它们集中到一处。登录信息以明文保存，在 Linux 和 macOS 上只有你自己的账号可以读取。`dou logout` 会删除它。
 

@@ -293,7 +293,7 @@ impl App {
         };
         let mut out = page.output(
             name,
-            &["作者", "内容", "评分", "赞", "时间"],
+            &["作者", "内容", "评分", "赞", "时间", "链接"],
             |c| {
                 let to = match c.reply_to.as_str() {
                     "" => String::new(),
@@ -305,6 +305,7 @@ impl App {
                     c.rating.map(|r| r.to_string()).unwrap_or_default(),
                     c.likes.to_string(),
                     c.created_at.clone(),
+                    c.url.clone(),
                 ]
             },
         );
@@ -328,13 +329,17 @@ impl App {
         }))
     }
 
-    pub fn list_mail(&self, person: Option<&Person>, args: &ListArgs) -> Result<Output> {
-        if !self.config.may_read_mail()? {
-            return Err(Error::Disabled(
-                "读豆邮默认是关闭的。请先问用户要不要打开；打开的命令是 dou config set doumail on"
-                    .into(),
-            ));
+    pub fn need_mail(&self) -> Result<()> {
+        if self.config.may_read_mail()? {
+            return Ok(());
         }
+        Err(Error::Disabled(
+            "豆邮默认是关闭的。请先问用户要不要打开；打开的命令是 dou config set doumail on".into(),
+        ))
+    }
+
+    pub fn list_mail(&self, person: Option<&Person>, args: &ListArgs) -> Result<Output> {
+        self.need_mail()?;
         let douban = self.douban()?;
         let page = read(args.window(), |page| match person {
             Some(person) => Ok(whole(douban.conversation(&person.author.id)?)),
@@ -359,7 +364,7 @@ impl App {
         let douban = self.douban()?;
         let (name, data) = match object {
             Object::Person(person) => ("person", json!(douban.profile(&person.author.id)?)),
-            Object::Group(group) => ("group", json!(douban.group_profile(&group)?)),
+            Object::Group(group) => ("group", json!(douban.group_profile(&group.id)?)),
             Object::Doulist { id, .. } => {
                 let profile = match douban.doulist_profile(&id)? {
                     Some(profile) => json!(profile),
@@ -411,7 +416,7 @@ impl App {
 }
 
 /// 介绍里各项的名目，按显示的次序。
-const PROFILE_LABELS: [(&str, &str); 23] = [
+const PROFILE_LABELS: [(&str, &str); 24] = [
     ("id", "ID"),
     ("name", "名字"),
     ("url", "链接"),
@@ -427,6 +432,7 @@ const PROFILE_LABELS: [(&str, &str); 23] = [
     ("following", "关注"),
     ("followers", "粉丝"),
     ("followed_by_me", "我关注了"),
+    ("joined", "我加入了"),
     ("follows_me", "关注了我"),
     ("books_done", "读过"),
     ("movies_done", "看过"),

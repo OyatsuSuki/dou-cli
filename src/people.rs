@@ -1,6 +1,6 @@
 //! 人、小组和豆列各自的介绍，以及谁关注了谁。
 
-use crate::community::{Batch, Group, count, next_start, parse_author};
+use crate::community::{Batch, count, next_start, parse_author};
 use crate::douban::{Douban, encode, text};
 use crate::error::{Error, Result};
 use crate::html::{between, plain, unescape};
@@ -47,6 +47,30 @@ pub struct Profile {
     pub groups: u64,
 }
 
+/// 我在小组里的身份。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Role {
+    Stranger,
+    Member,
+    Manager,
+    Banned,
+    /// 已申请，等待通过。
+    Requested,
+}
+
+impl Role {
+    /// 编号以小组页面的脚本为准。
+    fn parse(code: u64) -> Self {
+        match code {
+            1001 => Role::Member,
+            1002 => Role::Manager,
+            1004 => Role::Banned,
+            1005 | 1006 => Role::Requested,
+            _ => Role::Stranger,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize)]
 pub struct GroupProfile {
     pub id: String,
@@ -56,6 +80,9 @@ pub struct GroupProfile {
     pub created_at: String,
     pub owner: Author,
     pub members: u64,
+    pub joined: bool,
+    #[serde(skip)]
+    pub role: Role,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -69,7 +96,14 @@ pub struct DoulistProfile {
     pub updated_at: String,
     pub items: u64,
     pub followers: u64,
+    pub followed_by_me: bool,
     pub private: bool,
+}
+
+impl GroupProfile {
+    pub fn manages(&self) -> bool {
+        self.role == Role::Manager
+    }
 }
 
 impl Douban {
@@ -97,15 +131,14 @@ impl Douban {
         })
     }
 
-    pub fn group_profile(&self, group: &Group) -> Result<GroupProfile> {
-        let path = format!("group/{}", encode(&group.id));
+    pub fn group_profile(&self, group: &str) -> Result<GroupProfile> {
+        let path = format!("group/{}", encode(group));
         let found = self.api(&path, None).map_err(|e| match e {
-            Error::Api { status: 404, .. } => {
-                Error::Invalid(format!("没有找到小组“{}”", group.name))
-            }
+            Error::Api { status: 404, .. } => Error::Invalid(format!("没有找到小组“{group}”")),
             e => e,
         })?;
         let id = text(&found["id"]);
+        let role = Role::parse(count(&found["member_role"]));
         Ok(GroupProfile {
             url: format!("https://www.douban.com/group/{id}/"),
             id,
@@ -114,6 +147,8 @@ impl Douban {
             created_at: text(&found["create_time"]),
             owner: parse_author(&found["owner"]),
             members: count(&found["member_count"]),
+            joined: matches!(role, Role::Member | Role::Manager),
+            role,
         })
     }
 
@@ -139,6 +174,7 @@ impl Douban {
             updated_at: text(&found["update_time"]),
             items: count(&found["items_count"]),
             followers: count(&found["followers_count"]),
+            followed_by_me: found["is_follow"] == true,
             private: found["is_private"] == true,
         }))
     }

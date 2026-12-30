@@ -2,6 +2,7 @@
 
 use crate::community::{Batch, count, items, parse_author, total};
 use crate::douban::{Douban, score, text};
+use crate::engage::short_review_url;
 use crate::error::{Error, Result};
 use crate::model::{Work, WorkKind};
 use crate::post::Comment;
@@ -89,7 +90,13 @@ impl Douban {
         let found = self.api(&path, None)?;
         let reviews = items(&found, "interests")?;
         Ok(Batch {
-            items: reviews.iter().map(parse_short_review).collect(),
+            items: (reviews.iter())
+                .map(|item| {
+                    let review = parse_short_review(item);
+                    let url = short_review_url(kind, id, &review.id);
+                    Comment { url, ..review }
+                })
+                .collect(),
             more: !reviews.is_empty() && total(&found) > start + PAGE,
             total: Some(total(&found)),
         })
@@ -155,6 +162,7 @@ fn parse_short_review(item: &Value) -> Comment {
         author: parse_author(&item["user"]),
         created_at: text(&item["create_time"]),
         text: text(&item["comment"]),
+        url: String::new(),
         likes: count(&item["vote_count"]),
         rating: item["rating"]["value"].as_f64().map(|v| v as u8),
         reply_to: String::new(),

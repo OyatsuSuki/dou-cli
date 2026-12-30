@@ -4,7 +4,7 @@ use crate::error::{Error, Result};
 use crate::model::{
     EditState, Patch, Record, Status, Work, WorkKind, check_comment_length, rev_of,
 };
-use crate::store::{Store, WriteLog, now};
+use crate::store::{Store, WriteLog, new_batch, now};
 use serde::Serialize;
 
 /// 对一个作品的一项期望改动。
@@ -44,6 +44,20 @@ pub enum Outcome {
     Unverified,
     /// 因提前停下而没有处理。
     Pending,
+}
+
+impl Outcome {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Outcome::Planned => "planned",
+            Outcome::Applied => "applied",
+            Outcome::Unchanged => "unchanged",
+            Outcome::Conflict => "conflict",
+            Outcome::Failed => "failed",
+            Outcome::Unverified => "unverified",
+            Outcome::Pending => "pending",
+        }
+    }
 }
 
 #[derive(Debug, Serialize)]
@@ -189,7 +203,7 @@ impl Engine<'_> {
     }
 
     pub fn run(&mut self, changes: &[Change], progress: impl Fn(usize, &Row)) -> Result<Report> {
-        let batch = chrono::Local::now().format("%Y%m%d-%H%M%S-%3f").to_string();
+        let batch = new_batch();
         let mut report = Report {
             applied: true,
             batch: None,

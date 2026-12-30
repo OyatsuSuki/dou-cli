@@ -1,3 +1,4 @@
+mod actions;
 mod cli;
 mod doulists;
 mod lists;
@@ -6,6 +7,7 @@ mod output;
 mod posts;
 mod search;
 
+use actions::Verb;
 use clap::Parser;
 use cli::*;
 use dou_cli::apply::{Change, Effects, Engine, Report, Target};
@@ -160,6 +162,22 @@ fn dispatch(app: &mut App, command: Command) -> Result<Output> {
             from,
             write,
         } => app.edit_doulist(&from, &contents.targets, &Edit::Remove, &write),
+        Command::Follow {
+            targets,
+            cancel,
+            reason,
+            write,
+        } => app.engage(Verb::Follow, &targets, cancel, reason.as_deref(), &write),
+        Command::Like {
+            targets,
+            cancel,
+            write,
+        } => app.engage(Verb::Like, &targets, cancel, None, &write),
+        Command::Reply {
+            target,
+            text,
+            write,
+        } => app.reply(&target, &text, &write),
         Command::Export {
             range,
             filter,
@@ -173,17 +191,7 @@ fn dispatch(app: &mut App, command: Command) -> Result<Output> {
         } => app.import(&file, &write, &effects),
         Command::Undo { batch, write } => app.undo(&batch, &write),
         Command::History { batch, id, limit } => {
-            let mut writes = app.store()?.writes(batch.as_deref(), id.as_deref())?;
-            let total = writes.len();
-            writes.truncate(limit);
-            let mut table = new_table(&["批次", "时间", "ID", "标题", "结果", "改动"]);
-            for w in &writes {
-                let change = describe(w.kind, w.before.as_ref(), w.after.as_ref());
-                table.add_row([&w.batch, &w.at, &w.id, &w.title, &w.outcome, &change]);
-            }
-            let mut out: Output = json!({"total": total, "writes": writes}).into();
-            out.table = Some(table);
-            Ok(out)
+            app.history(batch.as_deref(), id.as_deref(), limit)
         }
         Command::Tag(command) => app.tag(command),
         Command::Sync { kinds, details } => {
@@ -1080,7 +1088,40 @@ impl App {
         .into())
     }
 
+    fn history(&self, batch: Option<&str>, id: Option<&str>, limit: usize) -> Result<Output> {
+        let store = self.store()?;
+        // 每项：时间、表格里的一行、完整内容。
+        let mut writes: Vec<(String, [String; 6], Value)> = Vec::new();
+        for w in store.writes(batch, id)? {
+            let change = describe(w.kind, w.before.as_ref(), w.after.as_ref());
+            let row = [&w.batch, &w.at, &w.id, &w.title, &w.outcome, &change].map(Clone::clone);
+            writes.push((w.at.clone(), row, json!(w)));
+        }
+        // 关注、赞和回复没有作品 ID。
+        for a in store.actions(batch)?.iter().filter(|_| id.is_none()) {
+            let change = match a.text.as_str() {
+                "" => a.action.label().to_string(),
+                text => format!("{}：{text}", a.action.label()),
+            };
+            let row = [&a.batch, &a.at, "", &a.title, &a.outcome, &change].map(str::to_string);
+            writes.push((a.at.clone(), row, json!(a)));
+        }
+        writes.sort_by(|a, b| b.0.cmp(&a.0));
+        let total = writes.len();
+        writes.truncate(limit);
+        let mut table = new_table(&["批次", "时间", "ID", "标题", "结果", "改动"]);
+        table.add_rows(writes.iter().map(|w| &w.1));
+        let writes: Vec<_> = writes.into_iter().map(|w| w.2).collect();
+        let mut out: Output = json!({"total": total, "writes": writes}).into();
+        out.table = Some(table);
+        Ok(out)
+    }
+
     fn undo(&self, batch: &str, write: &WriteArgs) -> Result<Output> {
+        let actions = self.store()?.actions(Some(batch))?;
+        if !actions.is_empty() {
+            return self.undo_actions(&actions, write);
+        }
         let writes = self.store()?.writes(Some(batch), None)?;
         if writes.is_empty() {
             return invalid(format!("没有批次“{batch}”，可用 dou history 查看"));
@@ -1396,6 +1437,7 @@ fn first_time_notice(key: &str) -> String {
     let what = match key {
         "write_single" => "单条修改",
         "write_batch" => "批量修改和撤销",
+        "write_publish" => "回复",
         _ => "删除记录",
     };
     format!(

@@ -204,20 +204,47 @@ impl Douban {
     }
 
     pub(crate) fn api(&self, path: &str, form: Option<&[(&str, String)]>) -> Result<Value> {
-        let url = format!("{}/rexxar/api/v2/{path}", self.hosts.mobile);
-        let cookie = self.session()?.cookie_header();
+        let mut url = format!("{}/rexxar/api/v2/{path}", self.hosts.mobile);
+        let session = self.session()?;
+        // 读取时不带 ck，豆瓣会当成没有登录：不说我关注了谁、赞过什么。
+        if let (None, Some(ck)) = (form, &session.ck) {
+            url += if path.contains('?') { "&ck=" } else { "?ck=" };
+            url += ck;
+        }
+        let cookie = session.cookie_header();
         let reply = self.send(&url, &self.hosts.mobile, true, Some(&cookie), form)?;
         read_json(&reply)
     }
 
     /// 网页自己的写入接口。
     pub(crate) fn web_post(&self, path: &str, form: &[(&str, String)]) -> Result<Value> {
-        let www = &self.hosts.www;
+        self.post_to(&self.hosts.www, path, form)
+    }
+
+    /// 图书、电影等站点各有自己的写入接口。
+    pub(crate) fn post_to(&self, host: &str, path: &str, form: &[(&str, String)]) -> Result<Value> {
         let cookie = self.session()?.cookie_header();
         let mut form = form.to_vec();
         form.push(("ck", self.ck()?));
-        let url = format!("{www}/{path}");
-        read_json(&self.send(&url, www, false, Some(&cookie), Some(&form))?)
+        let url = format!("{host}/{path}");
+        read_json(&self.send(&url, host, false, Some(&cookie), Some(&form))?)
+    }
+
+    /// 网页上“关注”豆列的链接。成功时跳转回豆列页面。
+    pub(crate) fn follow_doulist(&self, id: &str) -> Result<()> {
+        let (www, ck) = (&self.hosts.www, self.ck()?);
+        let cookie = self.session()?.cookie_header();
+        let url = format!("{www}/doulist/{id}/?collect=yes&ck={ck}");
+        let reply = self.send_once(&url, www, false, Some(&cookie), None)?;
+        match reply.status {
+            _ if reply.location.contains("/login") => Err(Error::Auth("登录已失效".into())),
+            200..=399 => Ok(()),
+            403 => Err(Error::Blocked("HTTP 403".into())),
+            status => Err(Error::Api {
+                status,
+                message: "没能关注豆列".into(),
+            }),
+        }
     }
 
     /// 登录后看到的桌面网页。
@@ -313,8 +340,7 @@ impl Douban {
     }
 
     pub fn raw_interest(&self, kind: WorkKind, id: &str) -> Result<Value> {
-        let ck = self.ck()?;
-        self.api(&format!("{}/{id}/interest?ck={ck}", kind.as_str()), None)
+        self.api(&format!("{}/{id}/interest", kind.as_str()), None)
     }
 
     /// 归类用的线索：简介、丛书、译者，以及其他用户常用的标签。

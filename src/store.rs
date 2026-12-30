@@ -1,3 +1,4 @@
+use crate::apply::Outcome;
 use crate::error::Result;
 use crate::model::{EditState, Record, StatusWord, WorkKind};
 use crate::post::{Article, PostKind};
@@ -36,6 +37,11 @@ CREATE TABLE IF NOT EXISTS articles (
     kind TEXT NOT NULL, id TEXT NOT NULL, data TEXT NOT NULL,
     PRIMARY KEY (kind, id)
 );
+CREATE TABLE IF NOT EXISTS actions (
+    seq INTEGER PRIMARY KEY, batch TEXT NOT NULL, at TEXT NOT NULL,
+    action TEXT NOT NULL, url TEXT NOT NULL, title TEXT NOT NULL,
+    text TEXT NOT NULL, result TEXT NOT NULL, outcome TEXT NOT NULL, error TEXT
+);
 CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
 ";
 
@@ -66,6 +72,59 @@ pub struct WriteLog {
     pub error: Option<String>,
     pub marked_at_before: Option<String>,
     pub marked_at_after: Option<String>,
+}
+
+/// 关注、赞和回复。
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Action {
+    #[default]
+    Follow,
+    Unfollow,
+    Like,
+    Unlike,
+    Reply,
+    DeleteReply,
+    Mail,
+}
+
+impl Action {
+    const ALL: [(Self, &str, &str); 7] = [
+        (Action::Follow, "follow", "关注"),
+        (Action::Unfollow, "unfollow", "取消关注"),
+        (Action::Like, "like", "赞"),
+        (Action::Unlike, "unlike", "取消赞"),
+        (Action::Reply, "reply", "回复"),
+        (Action::DeleteReply, "delete_reply", "删除回复"),
+        (Action::Mail, "mail", "发豆邮"),
+    ];
+
+    pub fn as_str(self) -> &'static str {
+        Self::ALL[self as usize].1
+    }
+
+    pub fn label(self) -> &'static str {
+        Self::ALL[self as usize].2
+    }
+}
+
+/// 一次关注、赞或回复的日志。
+#[derive(Debug, Clone, Default, Serialize)]
+pub struct ActionLog {
+    pub batch: String,
+    pub at: String,
+    pub action: Action,
+    /// 对象的链接。
+    pub url: String,
+    pub title: String,
+    /// 回复的内容；豆邮的不记。
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub text: String,
+    /// 新回复的链接。
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub result: String,
+    pub outcome: String,
+    pub error: Option<String>,
 }
 
 pub struct SyncCounts {
@@ -313,6 +372,61 @@ impl Store {
         Ok(rows.collect::<rusqlite::Result<_>>()?)
     }
 
+    /// 在提交前记下，返回日志编号。时间由这里填写。
+    pub fn begin_action(&self, log: &ActionLog) -> Result<i64> {
+        self.db.execute(
+            "INSERT INTO actions (batch, at, action, url, title, text, result, outcome)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, '', 'started')",
+            params![
+                log.batch,
+                now(),
+                log.action.as_str(),
+                log.url,
+                log.title,
+                log.text
+            ],
+        )?;
+        Ok(self.db.last_insert_rowid())
+    }
+
+    pub fn finish_action(
+        &self,
+        seq: i64,
+        outcome: Outcome,
+        result: &str,
+        error: Option<&str>,
+    ) -> Result<()> {
+        self.db.execute(
+            "UPDATE actions SET outcome = ?2, result = ?3, error = ?4 WHERE seq = ?1",
+            params![seq, outcome.as_str(), result, error],
+        )?;
+        Ok(())
+    }
+
+    /// 关注、赞和回复的日志，新的在前。
+    pub fn actions(&self, batch: Option<&str>) -> Result<Vec<ActionLog>> {
+        let mut query = self.db.prepare(
+            "SELECT batch, at, action, url, title, text, result, outcome, error
+             FROM actions WHERE ?1 IS NULL OR batch = ?1 ORDER BY seq DESC",
+        )?;
+        let rows = query.query_map(params![batch], |row| {
+            let name: String = row.get(2)?;
+            let action = Action::ALL.iter().find(|(_, n, _)| *n == name);
+            Ok(ActionLog {
+                batch: row.get(0)?,
+                at: row.get(1)?,
+                action: action.map(|a| a.0).unwrap_or_default(),
+                url: row.get(3)?,
+                title: row.get(4)?,
+                text: row.get(5)?,
+                result: row.get(6)?,
+                outcome: row.get(7)?,
+                error: row.get(8)?,
+            })
+        })?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
     fn meta(&self, key: &str) -> Result<Option<String>> {
         Ok(self
             .db
@@ -341,6 +455,11 @@ impl Store {
         )?;
         Ok(changed == 1)
     }
+}
+
+/// 一次写入的批次号。
+pub fn new_batch() -> String {
+    chrono::Local::now().format("%Y%m%d-%H%M%S-%3f").to_string()
 }
 
 pub fn now() -> String {
