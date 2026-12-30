@@ -154,6 +154,9 @@ fn language(record: &Record, details: &Details) -> Option<&'static str> {
     if title.chars().any(is_han) {
         return None;
     }
+    if let Some(language) = by_function_words(&title) {
+        return Some(language);
+    }
     let detector =
         Detector::with_allowlist(vec![Lang::Eng, Lang::Deu, Lang::Fra, Lang::Ita, Lang::Spa]);
     // 简介可能是别的语言写的，只在书名太短认不准时参考。
@@ -171,6 +174,32 @@ fn language(record: &Record, details: &Details) -> Option<&'static str> {
         Lang::Spa => Some("西班牙语"),
         _ => None,
     }
+}
+
+/// 书名往往太短，统计方法认不准，但里面的虚词很能说明问题。
+fn by_function_words(title: &str) -> Option<&'static str> {
+    const WORDS: [(&str, &str); 5] = [
+        (
+            "德语",
+            "der die das des dem den und zur zum im vom ein eine einer für von über als",
+        ),
+        (
+            "英语",
+            "the of and to on for with from by at an is how what its",
+        ),
+        ("法语", "le la les du et une dans sur pour des au aux"),
+        ("意大利语", "il lo gli della del di e nella per"),
+        ("西班牙语", "el los las y del una para por en"),
+    ];
+    let title = title.to_lowercase();
+    let words: Vec<&str> = title.split(|c: char| !c.is_alphabetic()).collect();
+    let mut scores = WORDS.map(|(language, list)| {
+        let hits = words.iter().filter(|w| list.split(' ').any(|x| x == **w));
+        (hits.count(), language)
+    });
+    scores.sort_by(|a, b| b.0.cmp(&a.0));
+    // 几种语言不分高下时不猜。
+    (scores[0].0 > scores[1].0).then_some(scores[0].1)
 }
 
 /// 把写法换成标签表里的名字，合并进原有标签。只补充，不删除。
@@ -262,6 +291,7 @@ mod tests {
         let none = Details::default();
         let german = "Die Produktivität der Natur und das neue Paradigma der Selbstorganisation in den Naturwissenschaften";
         assert_eq!(tagged(german, "某人", &none), ["德语"]);
+        assert_eq!(tagged("System der Weltalter", "某人", &none), ["德语"]);
         assert_eq!(tagged("安達としまむら", "入間人間", &none), ["日语"]);
         assert!(tagged("善恶的彼岸", "[德] 尼采", &none).is_empty());
     }
