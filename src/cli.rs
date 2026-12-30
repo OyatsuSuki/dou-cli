@@ -64,7 +64,8 @@ pub enum Command {
         #[command(flatten)]
         write: WriteArgs,
     },
-    /// 新建
+    /// 新建豆列，或发表日记、广播、帖子、评论，转发文章。
+    /// 正文写 Markdown，可以有小标题、加粗、列表、引用和链接，不能有图片
     #[command(subcommand)]
     New(NewCommand),
     /// 把作品或文章加进自己的豆列，不发广播。已经在里面的，只更新附言
@@ -356,6 +357,89 @@ pub enum NewCommand {
         #[command(flatten)]
         write: WriteArgs,
     },
+    /// 发表日记
+    #[command(name = "日记", alias = "note")]
+    Note {
+        #[command(flatten)]
+        article: ArticleArgs,
+        /// 仅自己可见
+        #[arg(long, conflicts_with = "draft")]
+        private: bool,
+        /// 同步到动态，关注你的人会看到
+        #[arg(long, conflicts_with_all = ["draft", "private"])]
+        broadcast: bool,
+        /// 只存成草稿，不发表，可以到网页上接着写
+        #[arg(long)]
+        draft: bool,
+        #[command(flatten)]
+        write: WriteArgs,
+    },
+    /// 发一条广播
+    #[command(name = "广播", alias = "status")]
+    Status {
+        /// 内容，- 表示从标准输入读取
+        #[arg(allow_hyphen_values = true)]
+        text: String,
+        /// 仅自己可见
+        #[arg(long, conflicts_with = "draft")]
+        private: bool,
+        /// 只存成草稿，不发表，可以到网页上接着写
+        #[arg(long)]
+        draft: bool,
+        #[command(flatten)]
+        write: WriteArgs,
+    },
+    /// 在加入的小组里发帖子
+    #[command(name = "帖子", alias = "topic")]
+    Topic {
+        #[command(flatten)]
+        article: ArticleArgs,
+        /// 小组的链接，或加入的小组的名字
+        #[arg(long)]
+        to: String,
+        /// 只存成草稿，不发表，可以到网页上接着写
+        #[arg(long)]
+        draft: bool,
+        #[command(flatten)]
+        write: WriteArgs,
+    },
+    /// 给作品写长篇评论，至少 140 字。短评用 dou set --comment
+    #[command(name = "评论", alias = "review")]
+    Review {
+        #[command(flatten)]
+        article: ArticleArgs,
+        /// 作品 ID、ISBN 或链接
+        #[arg(long)]
+        of: String,
+        /// 1 到 5；省略时沿用你已有的评分
+        #[arg(long, value_parser = clap::value_parser!(u8).range(1..=5))]
+        rating: Option<u8>,
+        /// 标明有剧透
+        #[arg(long)]
+        spoiler: bool,
+        #[command(flatten)]
+        write: WriteArgs,
+    },
+    /// 转发文章或广播到自己的动态
+    #[command(name = "转发", alias = "reshare")]
+    Reshare {
+        /// 文章或广播的完整链接
+        target: String,
+        /// 想说的话，- 表示从标准输入读取；可以省略
+        #[arg(default_value = "", allow_hyphen_values = true)]
+        text: String,
+        #[command(flatten)]
+        write: WriteArgs,
+    },
+}
+
+#[derive(Args)]
+pub struct ArticleArgs {
+    /// 正文的 Markdown 文件，- 表示从标准输入读取
+    pub file: String,
+    /// 标题
+    #[arg(long)]
+    pub title: String,
 }
 
 #[derive(Args)]

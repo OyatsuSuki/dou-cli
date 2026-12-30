@@ -417,7 +417,8 @@ pub enum Sort {
 pub fn merge(posts: Vec<Post>) -> Vec<Post> {
     let mut unique: Vec<Post> = Vec::new();
     for post in posts {
-        let same = |p: &&mut Post| p.kind == post.kind && p.id == post.id;
+        // 同步到动态的新式日记，在广播里也是同一个地址。
+        let same = |p: &&mut Post| p.id == post.id && (p.kind == post.kind || p.url == post.url);
         match unique.iter_mut().find(same) {
             Some(known) => known.absorb(post),
             None => unique.push(post),

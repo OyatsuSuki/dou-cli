@@ -13,6 +13,8 @@ const DESKTOP_UA: &str = "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KH
 pub const PAGE_SIZE: usize = 50;
 pub const SEARCH_PAGE_SIZE: usize = 15;
 const WEB_PAGE_SIZE: usize = 15;
+/// 移动接口用这个编号要求填验证码。
+const CAPTCHA_CODE: i64 = 1078;
 
 /// 测试时把所有请求改发到本机；其他地址一律忽略，以免把登录信息发出去。
 pub fn test_server() -> Option<String> {
@@ -142,13 +144,11 @@ impl Douban {
         cookie: Option<&str>,
         form: Option<&[(&str, String)]>,
     ) -> Result<Reply> {
-        if let Some(last) = self.last_request.get() {
-            std::thread::sleep(self.interval.saturating_sub(last.elapsed()));
-        }
+        self.pause();
         let agent_name = if mobile { MOBILE_UA } else { DESKTOP_UA };
         let referer = format!("{origin}/");
         let network = |e: ureq::Error| Error::Network(e.to_string());
-        let mut response = match form {
+        let response = match form {
             None => {
                 let mut request = self
                     .agent
@@ -175,6 +175,17 @@ impl Douban {
                     .map_err(network)
             }
         }?;
+        self.read(response)
+    }
+
+    /// 与上一次请求隔开一段时间。
+    fn pause(&self) {
+        if let Some(last) = self.last_request.get() {
+            std::thread::sleep(self.interval.saturating_sub(last.elapsed()));
+        }
+    }
+
+    fn read(&self, mut response: ureq::http::Response<ureq::Body>) -> Result<Reply> {
         self.last_request.set(Some(Instant::now()));
 
         let headers = response.headers();
@@ -191,7 +202,10 @@ impl Douban {
             .filter(|(_, v)| !v.is_empty() && v != "deleted")
             .collect();
         let status = response.status().as_u16();
-        let body = response.body_mut().read_to_string().map_err(network)?;
+        let body = response
+            .body_mut()
+            .read_to_string()
+            .map_err(|e| Error::Network(e.to_string()))?;
         if location.contains("sec.douban.com") || status == 429 {
             return Err(Error::Blocked(format!("HTTP {status}")));
         }
@@ -230,21 +244,52 @@ impl Douban {
         read_json(&self.send(&url, host, false, Some(&cookie), Some(&form))?)
     }
 
-    /// 网页上“关注”豆列的链接。成功时跳转回豆列页面。
+    /// 新版编辑器的写入接口：内容是 JSON，ck 放在请求头里。
+    pub(crate) fn api_json(&self, path: &str, body: &Value) -> Result<Value> {
+        self.pause();
+        let (mobile, www) = (&self.hosts.mobile, &self.hosts.www);
+        let response = self
+            .agent
+            .post(format!("{mobile}/rexxar/api/v2/{path}"))
+            .header("User-Agent", DESKTOP_UA)
+            .header("Referer", format!("{www}/"))
+            .header("Origin", www)
+            .header("X-CSRF-TOKEN", self.ck()?)
+            .header("Cookie", self.session()?.cookie_header())
+            .send_json(body)
+            .map_err(|e| Error::Network(e.to_string()))?;
+        read_json(&self.read(response)?)
+    }
+
+    pub(crate) fn api_delete(&self, path: &str) -> Result<()> {
+        self.pause();
+        let (mobile, ck) = (&self.hosts.mobile, self.ck()?);
+        let response = self
+            .agent
+            .delete(format!("{mobile}/rexxar/api/v2/{path}?ck={ck}"))
+            .header("User-Agent", MOBILE_UA)
+            .header("Referer", format!("{mobile}/"))
+            .header("Origin", mobile)
+            .header("Cookie", self.session()?.cookie_header())
+            .call()
+            .map_err(|e| Error::Network(e.to_string()))?;
+        read_json(&self.read(response)?).map(drop)
+    }
+
+    /// 网页上“关注”豆列的链接。
     pub(crate) fn follow_doulist(&self, id: &str) -> Result<()> {
         let (www, ck) = (&self.hosts.www, self.ck()?);
         let cookie = self.session()?.cookie_header();
         let url = format!("{www}/doulist/{id}/?collect=yes&ck={ck}");
-        let reply = self.send_once(&url, www, false, Some(&cookie), None)?;
-        match reply.status {
-            _ if reply.location.contains("/login") => Err(Error::Auth("登录已失效".into())),
-            200..=399 => Ok(()),
-            403 => Err(Error::Blocked("HTTP 403".into())),
-            status => Err(Error::Api {
-                status,
-                message: "没能关注豆列".into(),
-            }),
-        }
+        accepted(&self.send_once(&url, www, false, Some(&cookie), None)?)
+    }
+
+    /// 网页上“删除”之类只提交 ck 的表单。
+    pub(crate) fn submit(&self, host: &str, path: &str) -> Result<()> {
+        let cookie = self.session()?.cookie_header();
+        let form = [("ck", self.ck()?)];
+        let url = format!("{host}/{path}");
+        accepted(&self.send_once(&url, host, false, Some(&cookie), Some(&form))?)
     }
 
     /// 登录后看到的桌面网页。
@@ -567,6 +612,19 @@ fn list_item_ids(html: &str) -> impl Iterator<Item = String> {
     })
 }
 
+/// 网页表单成功时跳转，或返回一个网页。
+fn accepted(reply: &Reply) -> Result<()> {
+    match reply.status {
+        _ if reply.location.contains("/login") => Err(Error::Auth("登录已失效".into())),
+        200..=399 => Ok(()),
+        403 => Err(Error::Blocked("HTTP 403".into())),
+        status => Err(Error::Api {
+            status,
+            message: "豆瓣没有接受".into(),
+        }),
+    }
+}
+
 fn read_json(reply: &Reply) -> Result<Value> {
     if reply.location.contains("/login") || reply.location.contains("accounts.douban.com") {
         return Err(Error::Auth("登录已失效".into()));
@@ -585,7 +643,8 @@ fn read_json(reply: &Reply) -> Result<Value> {
         "{message} {}",
         json.as_ref().map(|v| text(&v["msg"])).unwrap_or_default()
     );
-    if hint.contains("captcha") || hint.contains("验证码") {
+    let needs_captcha = (json.as_ref()).is_some_and(|v| v["code"] == CAPTCHA_CODE);
+    if needs_captcha || hint.contains("captcha") || hint.contains("验证码") {
         return Err(Error::Blocked(message));
     }
     match reply.status {

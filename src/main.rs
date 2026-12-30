@@ -1,5 +1,6 @@
 mod actions;
 mod cli;
+mod create;
 mod doulists;
 mod lists;
 mod objects;
@@ -146,11 +147,7 @@ fn dispatch(app: &mut App, command: Command) -> Result<Output> {
                 .collect();
             app.write("write_delete", changes, &write, EXACT, true)
         }
-        Command::New(NewCommand::Doulist {
-            name,
-            private,
-            write,
-        }) => app.new_doulist(name.trim(), private, &write),
+        Command::New(new) => app.create(new),
         Command::Add {
             contents,
             to,
@@ -1097,8 +1094,13 @@ impl App {
             let row = [&w.batch, &w.at, &w.id, &w.title, &w.outcome, &change].map(Clone::clone);
             writes.push((w.at.clone(), row, json!(w)));
         }
-        // 关注、赞和回复没有作品 ID。
+        // 关注、赞、回复和发表没有作品 ID。
         for a in store.actions(batch)?.iter().filter(|_| id.is_none()) {
+            let mut a = a.clone();
+            // 发表的内容可能很长，看单独一个批次时才给全文。
+            if batch.is_none() {
+                a.text = actions::shorten(&a.text);
+            }
             let change = match a.text.as_str() {
                 "" => a.action.label().to_string(),
                 text => format!("{}：{text}", a.action.label()),
@@ -1437,7 +1439,7 @@ fn first_time_notice(key: &str) -> String {
     let what = match key {
         "write_single" => "单条修改",
         "write_batch" => "批量修改和撤销",
-        "write_publish" => "回复",
+        "write_publish" => "回复和发表",
         _ => "删除记录",
     };
     format!(

@@ -1,4 +1,4 @@
-//! 关注、赞和回复：预览、执行、读回核对，并记入历史。
+//! 关注、赞和回复，以及撤销发出的内容：预览、执行、读回核对，并记入历史。
 
 use crate::App;
 use crate::cli::WriteArgs;
@@ -8,6 +8,7 @@ use dou_cli::apply::Outcome;
 use dou_cli::douban::Douban;
 use dou_cli::engage::{Change, Joining, Standing, Target, reply_url};
 use dou_cli::error::{Error, Result, invalid};
+use dou_cli::publish::Own;
 use dou_cli::store::{Action, ActionLog, new_batch};
 use serde::Serialize;
 use serde_json::json;
@@ -265,12 +266,8 @@ impl App {
     }
 
     pub fn reply(&self, to: &str, words: &str, write: &WriteArgs) -> Result<Output> {
-        let mut words = words.to_string();
-        if words == "-" {
-            words.clear();
-            std::io::stdin().read_to_string(&mut words)?;
-        }
-        let words = words.trim();
+        let words = written(words)?;
+        let words = words.as_str();
         if words.is_empty() {
             return invalid("回复的内容是空的");
         }
@@ -323,25 +320,15 @@ impl App {
             None => article.url.clone(),
             Some(id) => reply_url(link, &article.url, id),
         };
-        let store = self.store()?;
-        // 重复执行同一条命令时不要发两遍；删掉之后可以再发。
-        let earlier = store.actions(None)?;
-        let is_deleted = |reply: &ActionLog| {
-            let mut later = earlier.iter().filter(|a| a.action == Action::DeleteReply);
-            later.any(|a| a.url == reply.result && a.outcome == "applied")
-        };
-        if earlier.iter().any(|a| {
-            a.action == Action::Reply
-                && a.outcome != "failed"
-                && (a.url == url && a.text == words)
-                && !is_deleted(a)
-        }) {
-            return invalid(
-                "你用 dou 在这里回复过同样的内容，没有再发。可以用 dou history 查看，或者换个说法",
-            );
-        }
-
         let title = article.heading();
+        let log = ActionLog {
+            action: Action::Reply,
+            url: url.clone(),
+            title: title.clone(),
+            text: words.into(),
+            ..ActionLog::default()
+        };
+        self.refuse_repeat(&log)?;
         let mut place = format!("“{}”", shorten(&title));
         if let Some(said) = &quoted {
             place += &format!("里的回复“{}”", shorten(said));
@@ -354,42 +341,24 @@ impl App {
         let mut text = format!("将公开回复{place}：\n\n{words}");
         let mut exit = 0;
         if apply {
-            let batch = new_batch();
-            let seq = store.begin_action(&ActionLog {
-                batch: batch.clone(),
-                action: Action::Reply,
-                url,
-                title,
-                text: words.into(),
-                ..ActionLog::default()
-            })?;
-            let (outcome, result, error) = match douban.reply(link, comment, words) {
-                Ok(id) => {
-                    let result = reply_url(link, &article.url, &id);
-                    match douban.reply_to(link, &id) {
-                        Ok(Some(_)) => (Outcome::Applied, result, None),
-                        Ok(None) => (Outcome::Unverified, result, Some(NOT_SHOWN.into())),
-                        Err(e) => (Outcome::Unverified, result, Some(e.to_string())),
-                    }
-                }
-                Err(e @ (Error::Network(_) | Error::Parse(_))) => {
-                    (Outcome::Unverified, String::new(), Some(unsure(&e)))
-                }
-                Err(e) => {
-                    store.finish_action(seq, Outcome::Failed, "", Some(&e.to_string()))?;
-                    return Err(e);
-                }
-            };
-            store.finish_action(seq, outcome, &result, error.as_deref())?;
-            data["outcome"] = json!(outcome);
-            data["batch"] = json!(batch);
-            data["reply"] = json!({"url": result});
-            data["error"] = json!(error);
-            text = match &error {
-                None => format!("已回复{place}：{result}"),
+            let sent = self.send_out(
+                log,
+                || {
+                    let id = douban.reply(link, comment, words)?;
+                    Ok(reply_url(link, &article.url, &id))
+                },
+                |sent| {
+                    let is_there = Own::parse(sent).map(|own| douban.is_there(&own));
+                    Ok((is_there.transpose()? != Some(true)).then(|| NOT_SHOWN.into()))
+                },
+            )?;
+            sent.describe(&mut data);
+            data["reply"] = json!({"url": sent.result});
+            text = match &sent.error {
+                None => format!("已回复{place}：{}", sent.result),
                 Some(error) => format!("回复{place}：{error}"),
             };
-            exit = if outcome == Outcome::Applied { 0 } else { 5 };
+            exit = sent.exit_code();
         }
         let mut out: Output = data.into();
         out.text = Some(text);
@@ -473,47 +442,119 @@ impl App {
             Action::Unfollow => (Verb::Follow, false),
             Action::Like => (Verb::Like, true),
             Action::Unlike => (Verb::Like, false),
-            Action::Reply => return self.delete_reply(first, write),
-            Action::DeleteReply => return invalid("删掉的回复不能恢复，可以重新回复"),
+            Action::Reply | Action::Publish | Action::SaveDraft | Action::Reshare => {
+                return self.delete_own(first, write);
+            }
+            Action::DeleteReply | Action::Delete => {
+                return invalid("删掉的内容不能恢复。原文还在 dou history 里，可以重新发表");
+            }
             Action::Mail => return invalid("豆邮发出后不能撤回"),
         };
         self.engage_as("write_batch", verb, &urls, cancel, None, write)
     }
 
-    fn delete_reply(&self, reply: &ActionLog, write: &WriteArgs) -> Result<Output> {
-        let Some(Target::Reply(link, id)) = Target::parse(&reply.result) else {
+    /// 发出一条内容，读回核对，并记入历史。`check` 返回读回后发现的问题。
+    pub fn send_out(
+        &self,
+        log: ActionLog,
+        send: impl FnOnce() -> Result<String>,
+        check: impl FnOnce(&str) -> Result<Option<String>>,
+    ) -> Result<Sent> {
+        let store = self.store()?;
+        let batch = new_batch();
+        let seq = store.begin_action(&ActionLog {
+            batch: batch.clone(),
+            ..log
+        })?;
+        let (result, error) = match send() {
+            Ok(result) => {
+                let error = check(&result).unwrap_or_else(|e| Some(e.to_string()));
+                (result, error)
+            }
+            Err(e @ (Error::Network(_) | Error::Parse(_))) => (String::new(), Some(unsure(&e))),
+            Err(e) => {
+                store.finish_action(seq, Outcome::Failed, "", Some(&e.to_string()))?;
+                return Err(e);
+            }
+        };
+        let outcome = match error {
+            None => Outcome::Applied,
+            Some(_) => Outcome::Unverified,
+        };
+        store.finish_action(seq, outcome, &result, error.as_deref())?;
+        Ok(Sent {
+            batch,
+            outcome,
+            result,
+            error,
+        })
+    }
+
+    /// 重复执行同一条命令时不要发两遍；删掉之后可以再发。
+    pub fn refuse_repeat(&self, new: &ActionLog) -> Result<()> {
+        let earlier = self.store()?.actions(None)?;
+        let is_deleted = |sent: &ActionLog| {
+            earlier.iter().any(|a| {
+                matches!(a.action, Action::DeleteReply | Action::Delete)
+                    && a.url == sent.result
+                    && a.outcome == "applied"
+            })
+        };
+        let same = earlier.iter().find(|a| {
+            (a.action, &a.url, &a.title, &a.text) == (new.action, &new.url, &new.title, &new.text)
+                && a.outcome != "failed"
+                && !is_deleted(a)
+        });
+        match same {
+            None => Ok(()),
+            Some(sent) => invalid(format!(
+                "你已经用 dou {}过同样的内容，没有再发：{}。可以用 dou history --batch {} 查看，或者改一改再发",
+                sent.action.label(),
+                sent.result,
+                sent.batch
+            )),
+        }
+    }
+
+    fn delete_own(&self, sent: &ActionLog, write: &WriteArgs) -> Result<Output> {
+        let Some(own) = Own::parse(&sent.result) else {
             return invalid(format!(
-                "当时没有得到这条回复的链接，请到网页上查看：{}",
-                reply.url
+                "当时没有得到新内容的链接，请到网页上查看并删除。{}",
+                sent.url
             ));
+        };
+        let (what, action) = match &own {
+            Own::Reply(..) => ("回复", Action::DeleteReply),
+            Own::Draft(_) => ("草稿", Action::Delete),
+            Own::Post(_) => ("发表的内容", Action::Delete),
         };
         let (apply, notices) = self.may_write("write_delete", write)?;
         let douban = self.douban()?;
-        let is_there = douban.reply_to(&link, &id)?.is_some();
+        let is_there = douban.is_there(&own)?;
         let mut outcome = if is_there {
             Outcome::Planned
         } else {
             Outcome::Unchanged
         };
         let mut data = json!({
-            "applied": apply, "action": Action::DeleteReply.as_str(),
-            "text": reply.text, "url": reply.result,
+            "applied": apply, "action": action.as_str(),
+            "title": sent.title, "text": sent.text, "url": sent.result,
         });
         if apply && is_there {
             let store = self.store()?;
             let batch = new_batch();
             let seq = store.begin_action(&ActionLog {
                 batch: batch.clone(),
-                action: Action::DeleteReply,
-                url: reply.result.clone(),
-                title: reply.title.clone(),
-                text: reply.text.clone(),
+                action,
+                url: sent.result.clone(),
+                title: sent.title.clone(),
+                text: sent.text.clone(),
                 ..ActionLog::default()
             })?;
-            let deleted = douban.delete_reply(&link, &id);
+            let deleted = douban.delete_own(&own);
             let error = deleted.as_ref().err().map(ToString::to_string);
-            outcome = match douban.reply_to(&link, &id) {
-                Ok(None) => Outcome::Applied,
+            outcome = match douban.is_there(&own) {
+                Ok(false) => Outcome::Applied,
                 _ if deleted.is_err() => Outcome::Failed,
                 _ => Outcome::Unverified,
             };
@@ -523,11 +564,15 @@ impl App {
         }
         data["outcome"] = json!(outcome);
         let mut out: Output = data.into();
+        let said = shorten(match sent.action {
+            Action::Publish | Action::SaveDraft if !sent.title.is_empty() => &sent.title,
+            _ => &sent.text,
+        });
         out.text = Some(match outcome {
-            Outcome::Planned => format!("将删除回复：{}", reply.text),
-            Outcome::Unchanged => "这条回复已经不在了".into(),
-            Outcome::Applied => format!("已删除回复：{}", reply.text),
-            _ => format!("没能确认回复已经删除，请查看：{}", reply.result),
+            Outcome::Planned => format!("将删除{what}：{said}"),
+            Outcome::Unchanged => format!("{what}已经不在了"),
+            Outcome::Applied => format!("已删除{what}：{said}"),
+            _ => format!("没能确认{what}已经删除，请查看：{}", sent.result),
         });
         out.exit = match outcome {
             Outcome::Failed | Outcome::Unverified => 5,
@@ -538,7 +583,42 @@ impl App {
     }
 }
 
-const NOT_SHOWN: &str = "豆瓣接受了请求，但读回来看不到，可能在审核。请不要重发";
+/// 一条内容发出后的结果。
+pub struct Sent {
+    pub batch: String,
+    pub outcome: Outcome,
+    /// 新内容的链接；没有得到时为空。
+    pub result: String,
+    pub error: Option<String>,
+}
+
+impl Sent {
+    pub fn describe(&self, data: &mut serde_json::Value) {
+        data["outcome"] = json!(self.outcome);
+        data["batch"] = json!(self.batch);
+        data["error"] = json!(self.error);
+    }
+
+    pub fn exit_code(&self) -> u8 {
+        if self.outcome == Outcome::Applied {
+            0
+        } else {
+            5
+        }
+    }
+}
+
+/// 命令行上写的内容，`-` 表示从标准输入读取。
+pub fn written(text: &str) -> Result<String> {
+    if text != "-" {
+        return Ok(text.trim().into());
+    }
+    let mut words = String::new();
+    std::io::stdin().read_to_string(&mut words)?;
+    Ok(words.trim().into())
+}
+
+pub const NOT_SHOWN: &str = "豆瓣接受了请求，但读回来看不到，可能在审核。请不要重发";
 
 /// 断网或回应读不懂时，不知道豆瓣有没有收到。
 fn unsure(e: &Error) -> String {
@@ -550,7 +630,7 @@ fn mail_url(id: &str) -> String {
 }
 
 /// 广播和回复没有标题，用开头的几句代替。
-fn shorten(text: &str) -> String {
+pub fn shorten(text: &str) -> String {
     let line = text.split_whitespace().collect::<Vec<_>>().join(" ");
     match line.char_indices().nth(50) {
         Some((end, _)) => format!("{}…", &line[..end]),

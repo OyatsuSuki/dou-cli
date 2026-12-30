@@ -624,7 +624,7 @@ fn sources<'a>(
         })),
         Range::Person(Person { author, .. }) => {
             if wants(PostKind::Note) {
-                let read = |page| douban.user_notes(&author.id, page);
+                let read = |page| douban.user_notes(author, page);
                 sources.push(Source::new("日记列表", usize::MAX, read));
             }
             if wants(PostKind::Review) {

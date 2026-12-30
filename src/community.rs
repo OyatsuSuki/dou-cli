@@ -17,6 +17,8 @@ const MIXED_PAGES: [(usize, usize); 3] = [(0, 10), (10, 50), (60, 40)];
 const GROUP_PAGE: usize = 50;
 const NOTE_PAGE: usize = 20;
 const USER_PAGE: usize = 20;
+/// 网页上一页日记的篇数。
+const USER_NOTES_PAGE: usize = 10;
 const REVIEW_PAGE: usize = 20;
 /// 要得再多，豆瓣一次也只给这么多。
 const COMMENT_PAGE: usize = 50;
@@ -124,10 +126,23 @@ impl Douban {
         Ok(Batch::new(posts, more))
     }
 
-    pub fn user_notes(&self, user: &str, page: usize) -> Result<Batch> {
-        let start = page * USER_PAGE;
-        let path = format!("user/{user}/notes?start={start}&count={USER_PAGE}");
-        listing(&self.api(&path, None)?, "notes", start + USER_PAGE)
+    /// 某人的日记，新的在前。接口只给出旧式日记，网页列表里两种都有；总数和赞数只有接口有。
+    /// 新式日记的赞数读全文时才知道。
+    pub fn user_notes(&self, user: &Author, page: usize) -> Result<Batch> {
+        let start = page * USER_NOTES_PAGE;
+        let id = &user.id;
+        let path = format!("user/{id}/notes?start={start}&count={USER_NOTES_PAGE}");
+        let mut batch = listing(&self.api(&path, None)?, "notes", start + USER_NOTES_PAGE)?;
+        let path = format!("people/{id}/notes?start={start}&type=note");
+        let html = self.web_page(&self.hosts.www, &path)?;
+        for item in html.split("class=\"note-item\"").skip(1) {
+            let known = |post: &Post| batch.items.iter().any(|p| p.id == post.id);
+            if let Some(post) = parse_note_item(item, user).filter(|p| !known(p)) {
+                batch.items.push(post);
+            }
+        }
+        (batch.items).sort_by(|a, b| b.created_at.cmp(&a.created_at));
+        Ok(batch)
     }
 
     pub fn user_reviews(&self, user: &str, page: usize) -> Result<Batch> {
@@ -373,6 +388,10 @@ fn parse_post(item: &Value) -> Option<Post> {
     let mut post = [&item["url"], &item["uri"]]
         .into_iter()
         .find_map(|url| Post::new(url.as_str()?))?;
+    // 新版日记的地址和广播一样，都是 /topic/。
+    if post.kind == PostKind::Status && (item["subtype"] == "note" || item["type"] == "note") {
+        post.kind = PostKind::Note;
+    }
     let owner = &item["owner"];
     let is_in_group = owner["type"] == "group";
     let author = [&item["author"], &item["user"], owner]
@@ -458,6 +477,25 @@ fn parse_note(html: &str) -> Option<Post> {
     let author = info.rsplit_once("</span>").map_or(info, |(_, name)| name);
     post.author.name = plain(author);
     post.excerpt = plain(between(html, "<p>", "</p>").unwrap_or_default());
+    Some(post)
+}
+
+/// 某人日记页面上的一篇。
+fn parse_note_item(html: &str, author: &Author) -> Option<Post> {
+    let heading = between(html, "<h3 class=\"note-title\">", "</h3>")?;
+    let mut post = Post::new(&unescape(between(heading, "href=\"", "\"")?))?;
+    post.kind = PostKind::Note;
+    post.title = plain(heading);
+    post.author = author.clone();
+    post.created_at = plain(between(html, "class=\"note-date\">", "<").unwrap_or_default());
+    let body = html.split_once("class=\"note-body\">").map_or("", |h| h.1);
+    let (body, replies) = match body.split_once("#comments\">") {
+        // 摘要后面跟着“(17回应)”的链接。
+        Some((body, replies)) => (body.rsplit_once("<a").map_or(body, |b| b.0), replies),
+        None => (body.split_once("</div>").map_or(body, |b| b.0), ""),
+    };
+    post.excerpt = plain(body);
+    post.replies = number_before(replies.split('<').next()?, "回应");
     Some(post)
 }
 

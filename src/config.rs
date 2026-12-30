@@ -60,7 +60,7 @@ pub const KEYS: &[Key] = &[
         name: "write_publish",
         default: "preview",
         kind: WRITE,
-        help: "以你的名义说话：回复文章和豆邮（dou reply），取值含义同上",
+        help: "以你的名义说话：回复、豆邮和发表（dou reply、dou new），取值含义同上",
     },
     Key {
         name: "broadcast",

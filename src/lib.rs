@@ -14,6 +14,8 @@ pub mod paths;
 pub mod people;
 pub mod plan;
 pub mod post;
+pub mod publish;
+pub mod richtext;
 pub mod session;
 pub mod stats;
 pub mod store;

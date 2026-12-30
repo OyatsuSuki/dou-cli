@@ -50,6 +50,8 @@ struct Site {
     replies: Vec<(String, String, Option<String>)>,
     /// 用户发出的豆邮。
     mails: Vec<String>,
+    /// 用户发表的内容和草稿：接口里的路径，例如 group/topic/700，和提交的各项。
+    published: Vec<(String, BTreeMap<String, String>)>,
     /// 读过几页粉丝。
     follower_pages: usize,
     /// GitHub 上的最新版本：版本号、程序内容、校验文件。
@@ -243,9 +245,24 @@ fn serve(mut request: tiny_http::Request, site: &Mutex<Site>) {
         .headers()
         .iter()
         .any(|h| h.field.equiv("Cookie") && h.value.as_str().contains("dbcl2=\"42:secret\""));
-    let form = parse_form(&body);
+    let header = |name: &'static str| {
+        let found = request.headers().iter().find(|h| h.field.equiv(name));
+        found.map(|h| h.value.to_string())
+    };
     let query = parse_form(query);
-    let is_post = *request.method() == tiny_http::Method::Post;
+    let is_delete = *request.method() == tiny_http::Method::Delete;
+    let form = match serde_json::from_str::<BTreeMap<String, Value>>(&body) {
+        // 新版编辑器发 JSON，ck 在请求头里。
+        Ok(json) => {
+            let text = |v: Value| v.as_str().map_or(v.to_string(), str::to_string);
+            let form = json.into_iter().map(|(k, v)| (k, text(v)));
+            form.chain(header("X-CSRF-TOKEN").map(|ck| ("ck".into(), ck)))
+                .collect()
+        }
+        Err(_) if is_delete => query.clone(),
+        Err(_) => parse_form(&body),
+    };
+    let is_post = is_delete || *request.method() == tiny_http::Method::Post;
     let dropped = {
         let mut site = site.lock().unwrap();
         let next = site.drop_replies.first().copied();
@@ -361,6 +378,9 @@ fn respond(
             work["interest"] = Value::Null;
             return (200, json!({"r": 0, "html": ""}), None);
         }
+        if let Some(reply) = publish(site, path, &form) {
+            return reply;
+        }
         if let Some(reply) = change_standing(site, path, &form) {
             return reply;
         }
@@ -392,6 +412,9 @@ fn respond(
             "create_time": date,
         });
         return (200, record.clone(), None);
+    }
+    if let Some(reply) = respond_published(site, path) {
+        return reply;
     }
     if let Some(reply) = respond_standing(site, path, query) {
         return reply;
@@ -559,6 +582,68 @@ fn respond(
         json!({"msg": "not_found", "code": 404, "localized_message": "要访问的内容不存在"}),
         None,
     )
+}
+
+/// 发表、存草稿、转发和删除。地址不认识时返回 `None`。
+fn publish(site: &mut Site, path: &str, form: &BTreeMap<String, String>) -> Option<Reply> {
+    let id = (700 + site.posts.len()).to_string();
+    let path = path.strip_prefix("/rexxar/api/v2/").unwrap_or(&path[1..]);
+    let ok = |value: Value| Some((200, value, None));
+    let mut add = |section: &str| {
+        site.published
+            .push((format!("{section}/{id}"), form.clone()));
+    };
+    match path.split('/').collect::<Vec<_>>()[..] {
+        ["topic", "post"] if form["content"].contains("验证") => Some((
+            403,
+            json!({"code": 1078, "msg": "need_tencent", "localized_message": "请完成验证"}),
+            None,
+        )),
+        ["topic", "post"] => {
+            add("group/topic");
+            ok(json!({"id": id, "url": format!("https://www.douban.com/topic/{id}/?_spm_id=TkVX")}))
+        }
+        ["dwarf", "drafts"] => {
+            add("dwarf");
+            ok(json!({"id": id.parse::<u64>().unwrap()}))
+        }
+        ["j", "review", "create"] if form["review[title]"].contains("不行") => {
+            ok(json!({"errors": {"text": "内容不合适"}}))
+        }
+        ["j", "review", "create"] => {
+            add("review");
+            ok(json!({"errors": null, "url": format!("https://book.douban.com/review/{id}/")}))
+        }
+        [.., "reshare"] => {
+            add("status");
+            ok(json!({"id": id}))
+        }
+        ["dwarf", id] | ["group", "topic", id, "delete"] | ["review" | "note", id, "remove"] => {
+            let suffix = format!("/{id}");
+            site.published.retain(|p| !p.0.ends_with(&suffix));
+            ok(json!({"r": 0}))
+        }
+        ["j", "status", "delete"] => {
+            let suffix = format!("/{}", form["sid"]);
+            site.published.retain(|p| !p.0.ends_with(&suffix));
+            ok(json!({"r": 0}))
+        }
+        _ => None,
+    }
+}
+
+/// 读回自己发表的内容。
+fn respond_published(site: &Site, path: &str) -> Option<Reply> {
+    let path = path.strip_prefix("/rexxar/api/v2/")?;
+    let (_, form) = site.published.iter().find(|p| p.0 == path)?;
+    let get = |name: &str| form.get(name).cloned().unwrap_or_default();
+    let is_private = get("accessible") == "private" && !site.ignore_private;
+    let id = path.rsplit('/').next().unwrap();
+    let value = json!({
+        "id": id, "title": get("title"), "is_private": is_private, "subtype": get("subtype"),
+        "url": format!("https://www.douban.com/{path}/"), "subject": {"type": "book"},
+    });
+    Some((200, value, None))
 }
 
 /// 关注、赞、回复和豆邮。地址不认识时返回 `None`。
@@ -831,6 +916,23 @@ fn respond_community(
             })
             .collect()
     };
+    // 网页的日记列表里还有地址是 /topic/ 的新式日记，接口里没有。
+    if let ["", "people", user, "notes"] = path.split('/').collect::<Vec<_>>()[..] {
+        let notes = site.articles.iter().map(|a| &a.2).filter(|a| {
+            let is_note = a["subtype"] == "note" || str(&a["url"]).contains("/note/");
+            is_first && is_note && a["user"]["id"] == user
+        });
+        let items = notes.map(|a| {
+            let (url, title) = (str(&a["url"]), str(&a["title"]));
+            format!(
+                "<div class=\"note-item\"><h3 class=\"note-title\"><a title=\"{title}\" href=\"{url}\">{title}</a></h3>\
+                 <span class=\"note-date\">{}</span><div class=\"note-body\"> {} <a href=\"{url}#comments\">(17回应)</a></div></div>",
+                str(&a["create_time"]),
+                str(&a["abstract"]),
+            )
+        });
+        return html(items.collect());
+    }
     let rest = path.strip_prefix("/rexxar/api/v2/").unwrap_or_default();
     match rest.split('/').collect::<Vec<_>>()[..] {
         ["search"] => {
@@ -3251,6 +3353,175 @@ fn mail_is_answered_only_when_allowed() {
     w.fails(&undo, 2, "invalid_input");
     let refused = w.fails(&["reply", SOMEONE, "广告", "--apply"], 1, "douban_api");
     assert!(refused.contains("内容不合适"), "{refused}");
+}
+
+/// 写好一篇文章，返回发表它的命令。
+fn article<'a>(w: &World, text: &str, args: &[&'a str]) -> Vec<&'a str> {
+    std::fs::write(w.path("a.md"), text).unwrap();
+    [&["new", args[0], "a.md", "--title", "标题"], &args[1..]].concat()
+}
+
+#[test]
+fn articles_are_published_once_and_can_be_undone() {
+    let w = world_with_articles();
+    let text = "## 小节\n\n有**重点**和[链接](https://example.com/)。\n";
+    let new = article(&w, text, &["日记", "--private"]);
+    let preview = w.ok(&new);
+    assert_eq!(preview["applied"], false);
+    assert_eq!(preview["text"], text.trim());
+    assert!(w.posts().is_empty());
+
+    let apply = [&new[..], &["--apply"]].concat();
+    let sent = w.ok(&apply);
+    assert_eq!(sent["outcome"], "applied");
+    let (path, form) = w.posts().remove(0);
+    assert_eq!(path, "/rexxar/api/v2/topic/post");
+    assert_eq!(
+        ["subtype", "title", "accessible", "send_status"].map(|k| form[k].as_str()),
+        ["note", "标题", "private", "false"]
+    );
+    let content: Value = serde_json::from_str(&form["content"]).unwrap();
+    assert_eq!(content["blocks"][0]["type"], "header-two");
+    assert_eq!(content["blocks"][1]["text"], "有重点和链接。");
+    w.fails(&apply, 2, "invalid_input");
+    assert_eq!(w.posts().len(), 1, "不重复发");
+
+    let undo = ["undo", sent["batch"].as_str().unwrap()];
+    assert_eq!(w.ok(&undo)["outcome"], "planned");
+    assert_eq!(w.site.lock().unwrap().published.len(), 1);
+    let undone = w.ok(&[&undo[..], &["--apply"]].concat());
+    assert_eq!(undone["outcome"], "applied");
+    assert!(w.site.lock().unwrap().published.is_empty());
+    let again = w.ok(&apply);
+    assert_eq!(again["outcome"], "applied", "删掉之后可以再发");
+
+    // 列出历史时不带出全文，单独看一个批次时才有。
+    let long = format!("{}末尾", "长".repeat(200));
+    let (code, broadcast) = w.run_with_input(&["new", "广播", "-", "--apply"], &long);
+    assert_eq!(code, 0, "{broadcast:#}");
+    let batch = broadcast["data"]["batch"].as_str().unwrap();
+    assert!(!w.ok(&["history"]).to_string().contains("末尾"));
+    let full = w.ok(&["history", "--batch", batch]);
+    assert_eq!(full["writes"][0]["text"], long);
+}
+
+#[test]
+fn drafts_and_reshares_are_undone_like_articles() {
+    let w = world_with_articles();
+    w.site.lock().unwrap().on.insert("group/98".into());
+    let group = "https://www.douban.com/group/98/";
+    let new = article(&w, "正文", &["帖子", "--to", group, "--draft", "--apply"]);
+    let draft = w.ok(&new);
+    let url = draft["url"].as_str().unwrap();
+    assert!(url.contains("/group/98/new_topic?draft_id=701"), "{url}");
+    let form = w.posts().remove(0).1;
+    let props: Value = serde_json::from_str(&form["draft_props"]).unwrap();
+    assert_eq!(
+        (&props["subtype"], &props["group"]["id"]),
+        (&json!("group"), &json!("98"))
+    );
+    let reshared = w.ok(&["new", "转发", NOTE, "值得读", "--apply"]);
+    assert_eq!(reshared["outcome"], "applied");
+    let form = w.posts().remove(1);
+    assert_eq!(
+        (form.0.as_str(), form.1["text"].as_str()),
+        ("/rexxar/api/v2/note/20/reshare", "值得读")
+    );
+    for sent in [draft, reshared] {
+        let undo = ["undo", sent["batch"].as_str().unwrap(), "--apply"];
+        assert_eq!(w.ok(&undo)["outcome"], "applied");
+    }
+    assert!(w.site.lock().unwrap().published.is_empty());
+    w.fails(&["new", "转发", "4"], 2, "invalid_input");
+}
+
+#[test]
+fn reviews_are_long_and_keep_the_known_rating() {
+    let w = world_with_articles();
+    let short = article(&w, "太短了", &["评论", "--of", "4"]);
+    let error = w.fails(&short, 2, "invalid_input");
+    assert!(error.contains("140"), "{error}");
+
+    w.site.lock().unwrap().works.get_mut("4").unwrap()["interest"]["rating"] =
+        json!({"value": 5, "max": 5});
+    let long = "很长的评论。".repeat(30);
+    let new = article(&w, &long, &["评论", "--of", "4", "--spoiler", "--apply"]);
+    let sent = w.ok(&new);
+    assert_eq!(
+        (&sent["outcome"], &sent["rating"]),
+        (&json!("applied"), &json!(5))
+    );
+    let form = w.posts().remove(0).1;
+    assert_eq!(
+        ["review[subject_id]", "review[rating]", "review[spoiler]"].map(|k| form[k].as_str()),
+        ["4", "5", "on"]
+    );
+    let undo = ["undo", sent["batch"].as_str().unwrap(), "--apply"];
+    assert_eq!(w.ok(&undo)["outcome"], "applied");
+
+    let mut refused = article(
+        &w,
+        &long,
+        &["评论", "--of", "4", "--rating", "3", "--apply"],
+    );
+    refused[4] = "不行";
+    let error = w.fails(&refused, 1, "douban_api");
+    assert!(error.contains("内容不合适"), "{error}");
+}
+
+#[test]
+fn doubtful_publishing_is_reported_and_not_repeated() {
+    let w = world_with_articles();
+    // 要求仅自己可见，豆瓣却公开了。
+    w.site.lock().unwrap().ignore_private = true;
+    let (code, shown) = w.run(&["new", "广播", "秘密", "--private", "--apply"]);
+    assert_eq!((code, &shown["data"]["outcome"]), (5, &json!("unverified")));
+    let undo = ["undo", shown["data"]["batch"].as_str().unwrap(), "--apply"];
+    assert_eq!(w.ok(&undo)["outcome"], "applied");
+
+    // 回应丢了，不知道有没有发出去。
+    w.site.lock().unwrap().drop_replies = vec![Fault::SilentWrite];
+    let (code, _) = w.run(&["new", "广播", "你好", "--apply"]);
+    assert_eq!(code, 5);
+    w.fails(&["new", "广播", "你好", "--apply"], 2, "invalid_input");
+
+    // 要验证码时没有发出，可以改存草稿。
+    let blocked = w.fails(&["new", "广播", "验证", "--apply"], 4, "blocked");
+    assert!(blocked.contains("--draft"), "{blocked}");
+    w.ok(&["new", "广播", "验证", "--draft", "--apply"]);
+
+    let written = w.posts().len();
+    let picture = article(&w, "![图](a.png)", &["日记", "--apply"]);
+    w.fails(&picture, 2, "invalid_input");
+    w.fails(&["new", "广播", " ", "--apply"], 2, "invalid_input");
+    let outside = "https://www.douban.com/group/98/";
+    let stranger = article(&w, "正文", &["帖子", "--to", outside, "--apply"]);
+    w.fails(&stranger, 2, "invalid_input");
+    w.ok(&["config", "set", "write_publish", "deny"]);
+    w.fails(&["new", "广播", "再说", "--apply"], 6, "write_denied");
+    assert_eq!(w.posts().len(), written);
+}
+
+#[test]
+fn diaries_at_new_addresses_are_still_diaries() {
+    let w = world_with_articles();
+    let mut site = w.site.lock().unwrap();
+    let new = json!({
+        "id": "22", "title": "新版日记", "abstract": "开头", "subtype": "note",
+        "user": {"type": "user", "id": "42", "name": "测试"},
+        "url": "https://www.douban.com/topic/22/?_spm_id=QUJD",
+        "create_time": "2026-02-01 00:00:00", "content": "<p>正文</p>",
+    });
+    site.articles.push(("topic", "22", new));
+    drop(site);
+    let shown = w.ok(&["show", "https://www.douban.com/topic/22/?_spm_id=QUJD"]);
+    assert_eq!(shown["posts"][0]["kind"], "note");
+    let listed = w.ok(&["list", "日记"]);
+    let post = &listed["posts"][0];
+    assert_eq!(
+        (&post["title"], &post["excerpt"], &post["replies"]),
+        (&json!("新版日记"), &json!("开头"), &json!(17))
+    );
 }
 
 fn outcomes(report: &Value) -> Vec<&str> {

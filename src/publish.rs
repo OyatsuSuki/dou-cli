@@ -1,0 +1,273 @@
+//! 发表日记、广播、帖子和长评，转发，存草稿，以及删除。接口取自豆瓣网页自己的脚本。
+
+use crate::douban::{Douban, text};
+use crate::engage::Target;
+use crate::error::{Error, Result};
+use crate::model::WorkKind;
+use crate::post::PostLink;
+use crate::richtext::RichText;
+use serde_json::{Value, json};
+
+/// 发表在哪里。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Place {
+    Note,
+    Status,
+    /// 小组的数字 ID 和名字。
+    Group(String, String),
+    /// 给一部作品写长评。
+    Work {
+        kind: WorkKind,
+        id: String,
+        rating: Option<u8>,
+        spoiler: bool,
+    },
+}
+
+/// 准备发表的一篇内容。
+#[derive(Debug, Clone)]
+pub struct Piece {
+    pub place: Place,
+    /// 广播没有标题。
+    pub title: String,
+    pub content: RichText,
+    pub private: bool,
+    /// 同步到动态，关注的人会看到。
+    pub broadcast: bool,
+}
+
+/// 用户自己发出、可以删除的东西。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Own {
+    Post(PostLink),
+    Reply(PostLink, String),
+    Draft(String),
+}
+
+impl Own {
+    pub fn parse(url: &str) -> Option<Self> {
+        if let Some((_, tail)) = url.split_once("draft_id=") {
+            let id: String = tail.chars().take_while(char::is_ascii_digit).collect();
+            return (!id.is_empty()).then_some(Own::Draft(id));
+        }
+        match Target::parse(url)? {
+            Target::Post(link) => Some(Own::Post(link)),
+            Target::Reply(link, id) => Some(Own::Reply(link, id)),
+            _ => None,
+        }
+    }
+}
+
+/// 网页上继续写草稿的地址。
+fn draft_url(place: &Place, id: &str) -> String {
+    match place {
+        Place::Group(group, _) => {
+            format!("https://www.douban.com/group/{group}/new_topic?draft_id={id}&group_id={group}")
+        }
+        _ => format!("https://www.douban.com/topic/create?draft_id={id}"),
+    }
+}
+
+impl Place {
+    /// 豆瓣给这类内容的名字。
+    fn subtype(&self) -> &'static str {
+        match self {
+            Place::Note => "note",
+            Place::Status => "personal",
+            Place::Group(..) => "group",
+            Place::Work { .. } => "review",
+        }
+    }
+
+    /// 发表后的网址。
+    fn url_of(&self, id: &str) -> String {
+        let section = match self {
+            Place::Note => "note",
+            Place::Status => "topic",
+            Place::Group(..) => "group/topic",
+            Place::Work { .. } => "review",
+        };
+        format!("https://www.douban.com/{section}/{id}/")
+    }
+}
+
+impl Douban {
+    /// 发表，返回新内容的链接。
+    pub fn publish(&self, piece: &Piece) -> Result<String> {
+        let content = json!(piece.content).to_string();
+        let created = match &piece.place {
+            Place::Work {
+                kind,
+                id,
+                rating,
+                spoiler,
+            } => {
+                let mut form = vec![
+                    ("is_rich", "1".to_string()),
+                    ("review[subject_id]", id.clone()),
+                    ("review[title]", piece.title.clone()),
+                    ("review[introduction]", String::new()),
+                    ("review[text]", content),
+                    (
+                        "review[rating]",
+                        rating.map_or(String::new(), |r| r.to_string()),
+                    ),
+                    (
+                        "review[spoiler]",
+                        if *spoiler { "on" } else { "" }.to_string(),
+                    ),
+                    ("review[donate]", String::new()),
+                    ("review[original]", String::new()),
+                    ("review[explanation_types]", String::new()),
+                ];
+                if *kind == WorkKind::Game {
+                    form.push(("review[rtype]", "R".into()));
+                }
+                let host = self.hosts.of_kind(*kind);
+                let created = self.post_to(host, "j/review/create", &form)?;
+                refused_review(&created)?;
+                created
+            }
+            place => {
+                let mut post = json!({
+                    "title": piece.title, "content": content, "subtype": place.subtype(),
+                    "send_status": piece.broadcast, "original": false,
+                });
+                match place {
+                    Place::Group(id, _) => post["group_id"] = json!(id),
+                    _ => {
+                        let accessible = if piece.private { "private" } else { "public" };
+                        post["accessible"] = json!(accessible);
+                        post["reply_limit"] = json!("A");
+                    }
+                }
+                self.api_json("topic/post", &post)?
+            }
+        };
+        new_url(&created, |id| piece.place.url_of(id))
+    }
+
+    /// 存成豆瓣草稿，返回在网页上接着写的地址。
+    pub fn save_draft(&self, piece: &Piece) -> Result<String> {
+        let mut props = json!({
+            "title": piece.title, "content": piece.content, "subtype": piece.place.subtype(),
+        });
+        if let Place::Group(id, name) = &piece.place {
+            props["group_id"] = json!(id);
+            props["group"] = json!({"id": id, "name": name});
+        }
+        let draft = json!({"draft_props": props.to_string()});
+        let saved = self.api_json("dwarf/drafts", &draft)?;
+        match id_of(&saved) {
+            id if id.is_empty() => Err(Error::Parse("没有拿到草稿的 ID".into())),
+            id => Ok(draft_url(&piece.place, &id)),
+        }
+    }
+
+    /// 转发到自己的动态，返回新广播的链接。
+    pub fn reshare(&self, link: &PostLink, words: &str) -> Result<String> {
+        let words = ("text", words.to_string());
+        let created = if link.section() == "status" {
+            self.web_post("j/status/reshare", &[("sid", link.id.clone()), words])?
+        } else {
+            let path = format!("{}/reshare?{}", link.api_path(), link.api_query());
+            self.api(&path, Some(&[words, ("ck", self.ck()?)]))?
+        };
+        let me = &self.session()?.user_id;
+        new_url(&created, |id| {
+            format!("https://www.douban.com/people/{me}/status/{id}/")
+        })
+    }
+
+    /// 我的一篇内容是否仅自己可见；豆瓣没有说明时为 `None`。
+    pub fn is_private(&self, link: &PostLink) -> Result<Option<bool>> {
+        let found = self.api(&format!("{}?{}", link.api_path(), link.api_query()), None)?;
+        // 新版内容用 is_private，旧版日记用 domain。
+        Ok(match (&found["is_private"], &found["domain"]) {
+            (Value::Bool(private), _) => Some(*private),
+            (_, Value::String(domain)) => Some(domain != "P"),
+            _ => None,
+        })
+    }
+
+    pub fn is_there(&self, own: &Own) -> Result<bool> {
+        let path = match own {
+            Own::Post(link) => format!("{}?{}", link.api_path(), link.api_query()),
+            Own::Reply(link, id) => return Ok(self.reply_to(link, id)?.is_some()),
+            Own::Draft(id) => format!("dwarf/{id}"),
+        };
+        match self.api(&path, None) {
+            Ok(_) => Ok(true),
+            Err(Error::Api { status: 404, .. }) => Ok(false),
+            Err(e) => Err(e),
+        }
+    }
+
+    pub fn delete_own(&self, own: &Own) -> Result<()> {
+        let link = match own {
+            Own::Post(link) => link,
+            Own::Reply(link, id) => return self.delete_reply(link, id),
+            Own::Draft(id) => return self.api_delete(&format!("dwarf/{id}")),
+        };
+        let id = &link.id;
+        match link.section() {
+            "group/topic" => {
+                let form = [("id", id.clone()), ("ck", self.ck()?)];
+                self.api(&format!("group/topic/{id}/delete"), Some(&form))
+                    .map(drop)
+            }
+            "status" => self
+                .web_post("j/status/delete", &[("sid", id.clone())])
+                .map(drop),
+            // 长评在图书、电影等站点上，主站会转过去，所以用它自己的地址。
+            "review" => {
+                let review = self.api(&link.api_path(), None)?;
+                let kind = WorkKind::from_douban(&text(&review["subject"]["type"]))
+                    .ok_or_else(|| Error::Parse("不知道这篇评论属于哪类作品".into()))?;
+                self.submit(self.hosts.of_kind(kind), &format!("review/{id}/remove"))
+            }
+            section => self.submit(&self.hosts.www, &format!("{section}/{id}/remove")),
+        }
+    }
+}
+
+/// 发表长评的接口用 200 返回各项错误。
+fn refused_review(reply: &Value) -> Result<()> {
+    let Some(errors) = reply["errors"].as_object().filter(|e| !e.is_empty()) else {
+        return Ok(());
+    };
+    if errors.contains_key("captcha") {
+        return Err(Error::Blocked("发表这篇评论要填验证码".into()));
+    }
+    let reasons: Vec<_> = errors.values().map(text).collect();
+    Err(Error::Api {
+        status: 200,
+        message: reasons.join("；"),
+    })
+}
+
+/// 草稿的 ID 是数字，其他内容的是文字。
+fn id_of(created: &Value) -> String {
+    match &created["id"] {
+        Value::Number(id) => id.to_string(),
+        id => text(id),
+    }
+}
+
+/// 从回应里找出新内容的链接。
+fn new_url(created: &Value, url_of: impl Fn(&str) -> String) -> Result<String> {
+    let id = id_of(created);
+    // 回应里的链接可能带有打开它必需的来源标记。
+    let given = ["url", "uri", "sharing_url"]
+        .iter()
+        .filter_map(|name| created[*name].as_str());
+    for url in given {
+        if let Some(link) = PostLink::parse(url).filter(|l| id.is_empty() || l.id == id) {
+            return Ok(link.web_url(url));
+        }
+    }
+    if id.is_empty() {
+        return Err(Error::Parse("没有拿到新内容的链接".into()));
+    }
+    Ok(url_of(&id))
+}

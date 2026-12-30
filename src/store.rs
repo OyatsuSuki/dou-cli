@@ -74,7 +74,7 @@ pub struct WriteLog {
     pub marked_at_after: Option<String>,
 }
 
-/// 关注、赞和回复。
+/// 标记以外的改动：关注、赞、回复和发表。
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Action {
@@ -86,10 +86,15 @@ pub enum Action {
     Reply,
     DeleteReply,
     Mail,
+    Publish,
+    SaveDraft,
+    Reshare,
+    /// 删除自己发表的内容或草稿。
+    Delete,
 }
 
 impl Action {
-    const ALL: [(Self, &str, &str); 7] = [
+    const ALL: [(Self, &str, &str); 11] = [
         (Action::Follow, "follow", "关注"),
         (Action::Unfollow, "unfollow", "取消关注"),
         (Action::Like, "like", "赞"),
@@ -97,6 +102,10 @@ impl Action {
         (Action::Reply, "reply", "回复"),
         (Action::DeleteReply, "delete_reply", "删除回复"),
         (Action::Mail, "mail", "发豆邮"),
+        (Action::Publish, "publish", "发表"),
+        (Action::SaveDraft, "save_draft", "存草稿"),
+        (Action::Reshare, "reshare", "转发"),
+        (Action::Delete, "delete", "删除"),
     ];
 
     pub fn as_str(self) -> &'static str {
@@ -108,19 +117,19 @@ impl Action {
     }
 }
 
-/// 一次关注、赞或回复的日志。
+/// 一次关注、赞、回复或发表的日志。
 #[derive(Debug, Clone, Default, Serialize)]
 pub struct ActionLog {
     pub batch: String,
     pub at: String,
     pub action: Action,
-    /// 对象的链接。
+    /// 对象的链接；日记和广播没有。
     pub url: String,
     pub title: String,
-    /// 回复的内容；豆邮的不记。
+    /// 回复或发表的内容；豆邮的不记。
     #[serde(skip_serializing_if = "String::is_empty")]
     pub text: String,
-    /// 新回复的链接。
+    /// 新回复或新内容的链接。
     #[serde(skip_serializing_if = "String::is_empty")]
     pub result: String,
     pub outcome: String,
@@ -403,7 +412,7 @@ impl Store {
         Ok(())
     }
 
-    /// 关注、赞和回复的日志，新的在前。
+    /// 关注、赞、回复和发表的日志，新的在前。
     pub fn actions(&self, batch: Option<&str>) -> Result<Vec<ActionLog>> {
         let mut query = self.db.prepare(
             "SELECT batch, at, action, url, title, text, result, outcome, error
