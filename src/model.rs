@@ -1,24 +1,123 @@
 use crate::error::{Result, invalid};
 use serde::{Deserialize, Serialize};
 
-/// 豆瓣图书短评的长度上限。
+/// 豆瓣短评的长度上限。网页脚本对图书以外的类型写的是 140，但 App 里都是 350。
 pub const MAX_COMMENT_CHARS: usize = 350;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+/// 作品的类型，名称与豆瓣接口一致。
+#[derive(
+    Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize,
+)]
 #[serde(rename_all = "lowercase")]
 pub enum WorkKind {
+    #[default]
     Book,
+    Movie,
+    Tv,
+    Music,
+    Game,
 }
 
+/// 豆瓣上一起列出的类型。影视在同一份列表和同一种搜索里。
+pub const SECTIONS: [(&str, &[WorkKind]); 4] = [
+    ("book", &[WorkKind::Book]),
+    ("movie", &[WorkKind::Movie, WorkKind::Tv]),
+    ("music", &[WorkKind::Music]),
+    ("game", &[WorkKind::Game]),
+];
+
 impl WorkKind {
+    pub const ALL: [WorkKind; 5] = [
+        WorkKind::Book,
+        WorkKind::Movie,
+        WorkKind::Tv,
+        WorkKind::Music,
+        WorkKind::Game,
+    ];
+
     pub fn as_str(self) -> &'static str {
         match self {
             WorkKind::Book => "book",
+            WorkKind::Movie => "movie",
+            WorkKind::Tv => "tv",
+            WorkKind::Music => "music",
+            WorkKind::Game => "game",
         }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            WorkKind::Book => "图书",
+            WorkKind::Movie => "电影",
+            WorkKind::Tv => "剧集",
+            WorkKind::Music => "音乐",
+            WorkKind::Game => "游戏",
+        }
+    }
+
+    /// 状态里的动词：想读、在看、听过、玩过。
+    fn verb(self) -> char {
+        match self {
+            WorkKind::Book => '读',
+            WorkKind::Movie | WorkKind::Tv => '看',
+            WorkKind::Music => '听',
+            WorkKind::Game => '玩',
+        }
+    }
+
+    /// 接口返回的类型名；`None` 表示 dou 还不支持，例如舞台剧。
+    pub fn from_douban(name: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|k| k.as_str() == name)
+    }
+
+    /// 用户写的类型，可以一次指明几种：`影视` 包括电影和剧集。
+    pub fn parse(text: &str) -> Result<Vec<Self>> {
+        let text = text.trim().to_lowercase();
+        if text == "影视" {
+            return Ok(vec![WorkKind::Movie, WorkKind::Tv]);
+        }
+        Self::ALL
+            .into_iter()
+            .find(|k| k.as_str() == text || k.label() == text)
+            .map(|k| vec![k])
+            .map_or_else(
+                || {
+                    invalid(format!(
+                        "无法识别类型“{text}”，可用：book、movie、tv、music、game，或 图书、电影、剧集、影视、音乐、游戏"
+                    ))
+                },
+                Ok,
+            )
+    }
+
+    /// 创作者在这个类型里的叫法。
+    pub fn creator_label(self) -> &'static str {
+        match self {
+            WorkKind::Book => "作者",
+            WorkKind::Movie | WorkKind::Tv => "导演",
+            WorkKind::Music => "音乐人",
+            WorkKind::Game => "开发商",
+        }
+    }
+
+    pub fn section(self) -> &'static str {
+        SECTIONS
+            .iter()
+            .find(|(_, kinds)| kinds.contains(&self))
+            .map_or("", |s| s.0)
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub fn section_label(section: &str) -> &'static str {
+    match section {
+        "book" => "图书",
+        "movie" => "影视",
+        "music" => "音乐",
+        _ => "游戏",
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Status {
     Wish,
@@ -46,23 +145,84 @@ impl Status {
         }
     }
 
-    pub fn label(self) -> &'static str {
-        match self {
-            Status::Wish => "想读",
-            Status::Doing => "在读",
-            Status::Done => "读过",
-        }
+    /// 豆瓣上的电影没有“在看”，因为一次就能看完。
+    pub fn exists_for(self, kind: WorkKind) -> bool {
+        !(kind == WorkKind::Movie && self == Status::Doing)
     }
 
-    pub fn parse(text: &str) -> Result<Self> {
-        match text.trim().to_ascii_lowercase().as_str() {
-            "wish" | "mark" | "想读" => Ok(Status::Wish),
-            "doing" | "do" | "在读" => Ok(Status::Doing),
-            "done" | "collect" | "读过" => Ok(Status::Done),
-            other => invalid(format!(
-                "无法识别状态“{other}”，请用 wish、doing、done 或 想读、在读、读过"
-            )),
+    pub fn label(self, kind: WorkKind) -> String {
+        let verb = kind.verb();
+        match self {
+            Status::Wish => format!("想{verb}"),
+            Status::Doing => format!("在{verb}"),
+            Status::Done => format!("{verb}过"),
         }
+    }
+}
+
+/// 用户写的状态。“看过”只适用于影视，`done` 适用于所有类型。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct StatusWord {
+    pub status: Status,
+    verb: Option<char>,
+}
+
+impl From<Status> for StatusWord {
+    fn from(status: Status) -> Self {
+        StatusWord { status, verb: None }
+    }
+}
+
+impl StatusWord {
+    pub fn parse(text: &str) -> Result<Self> {
+        let text = text.trim().to_lowercase();
+        let status = match text.as_str() {
+            "wish" | "mark" => Some(Status::Wish),
+            "doing" | "do" => Some(Status::Doing),
+            "done" | "collect" => Some(Status::Done),
+            _ => None,
+        };
+        if let Some(status) = status {
+            return Ok(status.into());
+        }
+        for kind in WorkKind::ALL {
+            for status in Status::ALL {
+                if status.label(kind) == text {
+                    let verb = Some(kind.verb());
+                    return Ok(StatusWord { status, verb });
+                }
+            }
+        }
+        invalid(format!(
+            "无法识别状态“{text}”，请用 wish、doing、done，或 想读、在读、读过（影视为“看”，音乐为“听”，游戏为“玩”）"
+        ))
+    }
+
+    /// 从说法看出的栏目：“看过”只能是影视。
+    pub fn section(self) -> Option<&'static str> {
+        let kind = WorkKind::ALL
+            .into_iter()
+            .find(|k| self.verb == Some(k.verb()));
+        kind.map(WorkKind::section)
+    }
+
+    pub fn fits(self, kind: WorkKind) -> bool {
+        self.verb.is_none_or(|v| v == kind.verb())
+    }
+
+    /// 对这个类型来说的状态。说法与类型对不上，往往是 ID 写错了。
+    fn on(self, kind: WorkKind) -> Result<Status> {
+        if !self.fits(kind) {
+            return invalid(format!(
+                "这是{}，状态应写成“{}”。请确认没有写错 ID",
+                kind.label(),
+                self.status.label(kind)
+            ));
+        }
+        if !self.status.exists_for(kind) {
+            return invalid("豆瓣上的电影没有“在看”状态，只有想看和看过");
+        }
+        Ok(self.status)
     }
 }
 
@@ -118,24 +278,31 @@ pub struct Record {
     pub kind: WorkKind,
     pub id: String,
     pub title: String,
-    pub authors: Vec<String>,
-    pub press: Vec<String>,
+    pub creators: Vec<String>,
+    pub publishers: Vec<String>,
     pub pubdate: String,
     #[serde(flatten)]
     pub state: EditState,
     pub marked_at: Option<String>,
-    /// 只存在本地的读过日期。
-    pub read_date: Option<String>,
+    #[serde(default)]
+    pub actors: Vec<String>,
+    #[serde(default)]
+    pub genres: Vec<String>,
+    /// 只存在本地的完成日期。
+    pub done_date: Option<String>,
 }
 
 impl Record {
     pub fn work(&self) -> Work {
         Work {
+            kind: self.kind,
             id: self.id.clone(),
             title: self.title.clone(),
-            authors: self.authors.clone(),
-            press: self.press.clone(),
+            creators: self.creators.clone(),
+            publishers: self.publishers.clone(),
             pubdate: self.pubdate.clone(),
+            actors: self.actors.clone(),
+            genres: self.genres.clone(),
             ..Work::default()
         }
     }
@@ -144,14 +311,26 @@ impl Record {
 /// 作品的公开信息，与个人记录无关。搜索结果里只有其中一部分，缺少的为空。
 #[derive(Debug, Clone, Default, PartialEq, Serialize)]
 pub struct Work {
+    pub kind: WorkKind,
     pub id: String,
     pub title: String,
     #[serde(skip_serializing_if = "String::is_empty")]
     pub subtitle: String,
-    pub authors: Vec<String>,
+    /// 作者、导演、音乐人或游戏开发商。
+    pub creators: Vec<String>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub translators: Vec<String>,
-    pub press: Vec<String>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub actors: Vec<String>,
+    /// 出版社、唱片公司或游戏发行商；影视没有。
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub publishers: Vec<String>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub genres: Vec<String>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub countries: Vec<String>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub platforms: Vec<String>,
     pub pubdate: String,
     #[serde(skip_serializing_if = "String::is_empty")]
     pub series: String,
@@ -163,31 +342,41 @@ pub struct Work {
 }
 
 impl Work {
-    /// 副标题、作者、译者、出版社和时间，用来分辨版本。
+    /// 副标题、创作者、译者、出版方和时间等，用来分辨版本。
     pub fn edition(&self) -> String {
         let translators = match self.translators.join("、") {
             names if names.is_empty() => names,
             names => format!("{names} 译"),
         };
-        [
+        // 游戏的搜索结果里没有开发商，只能靠平台分辨。
+        let platforms = match self.creators[..] {
+            [] => self.platforms.join("、"),
+            _ => String::new(),
+        };
+        let mut parts = vec![
             self.subtitle.clone(),
-            self.authors.join("、"),
+            self.creators.join("、"),
             translators,
-            self.press.join("、"),
+            platforms,
+            // 没有出版方的影视用国家来分辨。
+            self.publishers.join("、"),
+            self.countries.join("、"),
             self.pubdate.clone(),
-        ]
-        .into_iter()
-        .filter(|part| !part.is_empty())
-        .collect::<Vec<_>>()
-        .join(" / ")
+        ];
+        parts.retain(|part| !part.is_empty());
+        // 独立游戏的开发商和发行商常常是同一家。
+        parts.dedup();
+        parts.join(" / ")
     }
 
-    /// 是否看起来是同一本书的不同版本：书名相同，作者也对得上。
+    /// 是否看起来是同一作品的不同版本：标题相同，创作者也对得上。
     pub fn is_edition_of(&self, other: &Work) -> bool {
-        let names =
-            |w: &Work| -> Vec<String> { w.authors.iter().filter_map(|a| family_name(a)).collect() };
+        let names = |w: &Work| -> Vec<String> {
+            w.creators.iter().filter_map(|a| family_name(a)).collect()
+        };
         let (mine, theirs) = (names(self), names(other));
-        bare_title(&self.title) == bare_title(&other.title)
+        self.kind.section() == other.kind.section()
+            && bare_title(&self.title) == bare_title(&other.title)
             && (mine.is_empty() || theirs.is_empty() || mine.iter().any(|a| theirs.contains(a)))
     }
 }
@@ -226,7 +415,7 @@ fn without_brackets(text: &str) -> String {
     kept
 }
 
-/// 指明一个作品的写法。
+/// 用户指明一个作品的写法。
 #[derive(Debug, PartialEq, Eq)]
 pub enum Reference {
     Id(String),
@@ -244,7 +433,7 @@ impl Reference {
         Self::parse_exact(text).map_or_else(
             || {
                 invalid(format!(
-                    "“{text}”不是作品 ID、ISBN 或豆瓣链接。可以先用 dou search 按书名查找"
+                    "“{text}”不是作品 ID、ISBN 或豆瓣链接。可以先用 dou search 按标题查找"
                 ))
             },
             Ok,
@@ -254,7 +443,7 @@ impl Reference {
     /// 只认 ISBN 和豆瓣链接：像 `1984` 这样的短数字也可能是书名。
     pub fn parse_exact(text: &str) -> Option<Self> {
         if let Some((_, path)) = text.split_once("douban.com/") {
-            let rest = ["subject/", "book/"]
+            let rest = ["subject/", "game/", "book/", "movie/", "tv/", "music/"]
                 .iter()
                 .find_map(|p| path.split_once(p))?
                 .1;
@@ -310,7 +499,7 @@ fn isbn13(text: &str) -> Option<String> {
 /// 对记录的部分修改。外层 `None` 表示不改。
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Patch {
-    pub status: Option<Status>,
+    pub status: Option<StatusWord>,
     pub rating: Option<Option<u8>>,
     pub comment: Option<String>,
     pub tags: Option<Vec<String>>,
@@ -322,12 +511,13 @@ impl Patch {
         *self == Patch::default()
     }
 
-    pub fn apply(&self, before: Option<&EditState>) -> Result<EditState> {
-        let Some(status) = self.status.or(before.map(|b| b.status)) else {
-            return invalid("豆瓣上还没有这本书的记录，请同时指定状态");
+    pub fn apply(&self, kind: WorkKind, before: Option<&EditState>) -> Result<EditState> {
+        let asked = self.status.map(|word| word.on(kind)).transpose()?;
+        let Some(status) = asked.or(before.map(|b| b.status)) else {
+            return invalid("你在豆瓣上还没有标记过它，请同时指定状态");
         };
         if status == Status::Wish && matches!(self.rating, Some(Some(_))) {
-            return invalid("“想读”状态不能评分");
+            return invalid(format!("“{}”状态不能评分", status.label(kind)));
         }
         let rating = match status {
             Status::Wish => None,
@@ -386,7 +576,7 @@ pub fn parse_tags(text: &str) -> Vec<String> {
 }
 
 /// 接受 `2019`、`2019-05`、`2019-05-03`，分隔符也可以是 `/`（电子表格常会改写）。
-pub fn parse_read_date(text: &str) -> Result<String> {
+pub fn parse_done_date(text: &str) -> Result<String> {
     let bad = || {
         invalid(format!(
             "无法识别日期“{text}”，请用 2019、2019-05 或 2019-05-03；表格软件可能改写了日期，可把这一列设为文本格式"
@@ -407,7 +597,7 @@ pub fn parse_read_date(text: &str) -> Result<String> {
         .flatten();
     let Some(date) = date else { return bad() };
     if date > chrono::Local::now().date_naive() {
-        return invalid(format!("读过日期“{text}”在未来"));
+        return invalid(format!("日期“{text}”在未来"));
     }
     Ok(match numbers.len() {
         1 => format!("{year}"),
@@ -433,10 +623,10 @@ mod tests {
     #[test]
     fn patch_changes_only_what_it_names() {
         let patch = Patch {
-            status: Some(Status::Done),
+            status: Some(Status::Done.into()),
             ..Patch::default()
         };
-        let after = patch.apply(Some(&wish())).unwrap();
+        let after = patch.apply(WorkKind::Book, Some(&wish())).unwrap();
         assert_eq!(
             after,
             EditState {
@@ -459,7 +649,7 @@ mod tests {
             tags: Some(vec![]),
             ..Patch::default()
         };
-        let after = patch.apply(Some(&before)).unwrap();
+        let after = patch.apply(WorkKind::Book, Some(&before)).unwrap();
         assert_eq!(
             (after.rating, after.comment.as_str(), after.tags.len()),
             (None, "", 0)
@@ -477,21 +667,21 @@ mod tests {
             status: Status::Done,
             ..wish()
         };
-        assert!(rate(5).apply(Some(&wish())).is_err());
-        assert!(rate(6).apply(Some(&done)).is_err());
-        assert!(rate(5).apply(None).is_err());
-        assert!(rate(5).apply(Some(&done)).is_ok());
+        assert!(rate(5).apply(WorkKind::Book, Some(&wish())).is_err());
+        assert!(rate(6).apply(WorkKind::Book, Some(&done)).is_err());
+        assert!(rate(5).apply(WorkKind::Book, None).is_err());
+        assert!(rate(5).apply(WorkKind::Book, Some(&done)).is_ok());
         let comment = |n| Patch {
             comment: Some("字".repeat(n)),
             ..Patch::default()
         };
-        assert!(comment(350).apply(Some(&done)).is_ok());
-        assert!(comment(351).apply(Some(&done)).is_err());
+        assert!(comment(350).apply(WorkKind::Book, Some(&done)).is_ok());
+        assert!(comment(351).apply(WorkKind::Book, Some(&done)).is_err());
         let ascii = Patch {
             comment: Some("a".repeat(700)),
             ..Patch::default()
         };
-        assert!(ascii.apply(Some(&done)).is_ok());
+        assert!(ascii.apply(WorkKind::Book, Some(&done)).is_ok());
     }
 
     #[test]
@@ -508,11 +698,11 @@ mod tests {
 
     #[test]
     fn read_dates_accept_partial_and_slashes() {
-        assert_eq!(parse_read_date("2019").unwrap(), "2019");
-        assert_eq!(parse_read_date("2019/5").unwrap(), "2019-05");
-        assert_eq!(parse_read_date("2019/5/3").unwrap(), "2019-05-03");
+        assert_eq!(parse_done_date("2019").unwrap(), "2019");
+        assert_eq!(parse_done_date("2019/5").unwrap(), "2019-05");
+        assert_eq!(parse_done_date("2019/5/3").unwrap(), "2019-05-03");
         for bad in ["2019-02-30", "去年", "9998", "2019-1-1-1"] {
-            assert!(parse_read_date(bad).is_err(), "{bad}");
+            assert!(parse_done_date(bad).is_err(), "{bad}");
         }
     }
 
@@ -560,7 +750,7 @@ mod tests {
     fn editions_share_a_title_and_an_author() {
         let work = |title: &str, author: &str| Work {
             title: title.into(),
-            authors: vec![author.into()],
+            creators: vec![author.into()],
             ..Work::default()
         };
         let book = work("纯粹理性批判", "康德");

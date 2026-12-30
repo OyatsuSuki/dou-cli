@@ -58,7 +58,7 @@ fn interest(status: &str, comment: &str, tags: &[&str], date: &str) -> Value {
 
 fn work(id: &str, title: &str, interest: Value) -> (String, Value) {
     let work = json!({
-        "id": id, "title": title, "author": ["某作者"], "press": ["某出版社"],
+        "id": id, "type": "book", "title": title, "author": ["某作者"], "press": ["某出版社"],
         "pubdate": ["2010-1"], "interest": interest,
     });
     (id.to_string(), work)
@@ -323,26 +323,29 @@ fn respond(
         assert_eq!(form["ck"], "CK");
         site.posts.push((path.to_string(), form.clone()));
         if path == "/j/interest/remove_interest" {
-            assert_eq!(form["type"], "book");
-            site.works.get_mut(&form["subjectId"]).unwrap()["interest"] = Value::Null;
+            let work = site.works.get_mut(&form["subjectId"]).unwrap();
+            assert_eq!(form["type"], work["type"].as_str().unwrap());
+            work["interest"] = Value::Null;
             return (200, json!({"r": 0, "html": ""}), None);
         }
         let parts: Vec<&str> = path
-            .trim_start_matches("/rexxar/api/v2/book/")
+            .trim_start_matches("/rexxar/api/v2/")
             .split('/')
             .collect();
         let ignore_private = site.ignore_private;
-        let record = &mut site.works.get_mut(parts[0]).unwrap()["interest"];
+        let work = site.works.get_mut(parts[1]).unwrap();
+        assert_eq!(work["type"], parts[0], "类型不对时豆瓣不会接受");
+        let record = &mut work["interest"];
         let old = record["status"].clone();
         // 状态变化时，标记日期变成今天。
-        let date = if old == parts[1] {
+        let date = if old == parts[2] {
             record["create_time"].clone()
         } else {
             json!("2026-12-30 09:00:00")
         };
         let rating: u8 = form.get("rating").map_or(0, |r| r.parse().unwrap());
         *record = json!({
-            "status": parts[1],
+            "status": parts[2],
             "rating": if rating == 0 { Value::Null } else { json!({"value": rating, "max": 5}) },
             "comment": form["comment"],
             "tags": form["tags"].split(',').filter(|t| !t.is_empty()).collect::<Vec<_>>(),
@@ -362,6 +365,7 @@ fn respond(
             .works
             .iter()
             .filter(|(_, w)| !site.web_list_empty && w["interest"]["status"] == status)
+            .filter(|(_, w)| w["type"] == "book")
             .skip(start)
             .take(15)
             .map(|(id, _)| {
@@ -380,6 +384,10 @@ fn respond(
             .works
             .values()
             .filter(|w| w["interest"]["status"] == query["status"].as_str())
+            .filter(|w| match query["type"].as_str() {
+                "movie" => w["type"] == "movie" || w["type"] == "tv",
+                section => w["type"] == section,
+            })
             .map(|w| {
                 let mut item = w["interest"].clone();
                 item["subject"] = w.clone();
@@ -394,6 +402,27 @@ fn respond(
         return (
             200,
             json!({"total": total, "start": start, "count": count, "interests": page}),
+            None,
+        );
+    }
+    if path == "/movie/subject_search" {
+        let found: Vec<Value> = (site.works.iter())
+            .filter(|(_, w)| w["type"] == "movie" || w["type"] == "tv")
+            .filter(|(_, w)| w["title"].to_string().contains(&query["search_text"]))
+            .map(|(id, w)| {
+                let labels = if w["type"] == "tv" { json!([{"text": "剧集"}]) } else { json!([]) };
+                json!({
+                    "url": format!("https://movie.douban.com/subject/{id}/"),
+                    "id": id.parse::<u64>().unwrap(), "labels": labels,
+                    "title": format!("{} Original Title\u{200e} (2010)", w["title"].as_str().unwrap()),
+                    "abstract": "美国 / 科幻 / 162分钟", "abstract_2": "某导演 / 某演员",
+                })
+            })
+            .collect();
+        let page = json!({"total": found.len(), "error_info": "", "items": found});
+        return (
+            200,
+            Value::String(format!("window.__DATA__ = {page};")),
             None,
         );
     }
@@ -412,6 +441,7 @@ fn respond(
         let found: Vec<Value> = site
             .works
             .values()
+            .filter(|w| w["type"] == "book")
             .filter(|w| {
                 let text = format!("{}{}{}", w["title"], w["author"], w["isbn"]);
                 let mut words = query["search_text"].split_whitespace();
@@ -438,7 +468,8 @@ fn respond(
         let html = format!("<script>window.__DATA__ = {page};\nwindow.x = {{}};</script>");
         return (200, Value::String(html), None);
     }
-    if let Some(rest) = path.strip_prefix("/rexxar/api/v2/book/") {
+    if let Some(rest) = path.strip_prefix("/rexxar/api/v2/") {
+        let (kind, rest) = rest.split_once('/').unwrap();
         if site.blocked_work.is_some_and(|id| rest == id) {
             let page = "https://sec.douban.com/c".into();
             return (302, json!({}), Some(("Location", page)));
@@ -451,7 +482,9 @@ fn respond(
             Some(id) => (id, true),
             None => (rest, false),
         };
-        if let Some(work) = site.works.get(id) {
+        if let Some(work) = site.works.get(id)
+            && (kind == "subject" || work["type"] == kind)
+        {
             // 与真实豆瓣一致：作品详情里的 interest 总是 null，个人记录要单独读取。
             let mut detail = work.clone();
             detail["interest"] = Value::Null;
@@ -536,7 +569,7 @@ fn wish_books_become_read_with_their_own_edits() {
     );
 
     let read = w.ok(&["list", "--status", "读过", "--query", "国富论"]);
-    assert_eq!(read["records"][0]["read_date"], "2013-05");
+    assert_eq!(read["records"][0]["done_date"], "2013-05");
     let history = w.ok(&["history", "--id", "1"]);
     assert_eq!(
         history["writes"][0]["marked_at_before"], "2012-03-04 08:00:00",
@@ -808,7 +841,6 @@ fn a_plan_with_any_bad_row_is_rejected_whole() {
         ("id,new_status\n1,done\n1,wish\n", "重复"),
         ("id,new_tag\n1,经济\n", "new_tag"),
         ("title,new_status\n三体,done\n", "id"),
-        ("id,new_status\n777,done\n", "777"),
         ("id,new_status\n1,\n", "没有填写"),
     ] {
         w.plan(bad);
@@ -825,6 +857,9 @@ fn a_plan_with_any_bad_row_is_rejected_whole() {
         );
         assert!(message.contains(hint), "{message}");
     }
+    w.plan("id,new_status\n1,done\n777,done\n");
+    let missing = w.fails(&["import", "plan.csv", "--apply"], 2, "not_found");
+    assert!(missing.contains("777"));
     assert!(w.posts().is_empty());
 }
 
@@ -840,7 +875,7 @@ fn sync_keeps_everything_and_reports_the_tag_library() {
         .find(|r| r["id"] == "1")
         .unwrap();
     assert_eq!(
-        (&first["authors"], &first["press"]),
+        (&first["creators"], &first["publishers"]),
         (&json!(["某作者"]), &json!(["某出版社"]))
     );
     let tags = w.ok(&["tag", "list"]);
@@ -883,7 +918,7 @@ fn sync_reads_every_page() {
     }
     let result = w.ok(&["sync"]);
     assert_eq!(
-        (&result["by_status"]["wish"], &result["complete"]),
+        (&result["by_kind"]["book"]["wish"], &result["complete"]),
         (&json!(123), &json!(true))
     );
 }
@@ -1228,7 +1263,7 @@ fn books_are_tagged_with_approved_tags_only() {
     assert_eq!(w.ok(&["sync", "--details"])["details"]["already_had"], 4);
     let common = w.ok(&["stats", "--by", "common-tag"]);
     assert_eq!(common["groups"]["common-tag"]["distinct"], 6, "含“无”");
-    let common = w.ok(&["stats", "--by", "common-tag", "--min-books", "2"]);
+    let common = w.ok(&["stats", "--by", "common-tag", "--min-count", "2"]);
     assert_eq!(common["groups"]["common-tag"]["distinct"], 0);
     let listed = w.ok(&["list", "--details", "--query", "三体"]);
     assert_eq!(
@@ -1246,17 +1281,17 @@ fn books_are_tagged_with_approved_tags_only() {
         "export",
         "--from",
         "proposal.csv",
-        "--min-books",
+        "--min-count",
         "2",
         "-o",
         "tags.xlsx",
     ]);
-    assert_eq!(proposed["too_few_books"], json!(["经济学"]));
+    assert_eq!(proposed["too_few"], json!(["经济学"]));
     let rows = proposed["tags"].as_array().unwrap();
     let find = |name: &str| rows.iter().find(|r| r["name"] == name).unwrap();
     assert_eq!(find("小说")["approved"], true, "已有的标签要复用");
     assert_eq!(find("科幻")["approved"], false);
-    assert_eq!(find("科幻")["books"], 2);
+    assert_eq!(find("科幻")["count"], 2);
 
     // 原样读回：只保留已有的标签。
     let approved = w.ok(&["tag", "import", "tags.xlsx"]);
@@ -1302,7 +1337,7 @@ fn books_are_tagged_with_approved_tags_only() {
     std::fs::write(w.path("picks.csv"), "id,tags,unsure\n4,科幻,内容不像\n").unwrap();
     let assigned = w.ok(&["tag", "assign", "--from", "picks.csv", "-o", "picked.xlsx"]);
     assert_eq!(
-        (&assigned["books"], &assigned["to_check"]),
+        (&assigned["records"], &assigned["to_check"]),
         (&json!(1), &json!(1))
     );
     w.ok(&["import", "picked.xlsx", "--apply"]);
@@ -1338,7 +1373,7 @@ fn statistics_count_filtered_books_and_admit_unclear_dates() {
         let pair = |c: &Value| {
             (
                 c["name"].as_str().unwrap().to_string(),
-                c["books"].as_u64().unwrap(),
+                c["count"].as_u64().unwrap(),
             )
         };
         counts.iter().map(pair).collect()
@@ -1349,7 +1384,7 @@ fn statistics_count_filtered_books_and_admit_unclear_dates() {
     let (_, out) = w.run(&["stats", "--status", "done"]);
     let data = &out["data"];
     assert_eq!(
-        (&data["books"], &data["average_rating"]),
+        (&data["records"], &data["average_rating"]),
         (&json!(3), &json!(4.0))
     );
     // 填过读过日期的按它算；只有《三体》的日期说不准。
@@ -1358,10 +1393,10 @@ fn statistics_count_filtered_books_and_admit_unclear_dates() {
         pairs(&[("2026", 1), ("2019", 1), ("2013", 1)])
     );
     assert!(
-        out["notices"][0].as_str().unwrap().contains("其中 1 本"),
+        out["notices"][0].as_str().unwrap().contains("其中 1 条"),
         "{out}"
     );
-    assert_eq!(counts(data, "author"), pairs(&[("某作者", 3)]));
+    assert_eq!(counts(data, "creator"), pairs(&[("某作者", 3)]));
     assert_eq!(counts(data, "rating"), pairs(&[("无", 2), ("4 星", 1)]));
 
     let tags = w.ok(&["stats", "--by", "tag", "--limit", "1"]);
@@ -1412,8 +1447,8 @@ fn search_shows_editions_and_what_is_already_marked() {
     let w = world_with_editions();
     let found = w.ok(&["search", "论自由"]);
     assert_eq!(found["total"], 2);
-    assert_eq!(found["works"][0]["authors"], json!(["某作者", "甲"]));
-    assert_eq!(found["works"][1]["authors"], json!(["某作者", "乙"]));
+    assert_eq!(found["works"][0]["creators"], json!(["某作者", "甲"]));
+    assert_eq!(found["works"][1]["creators"], json!(["某作者", "乙"]));
     assert_eq!(found["works"][0]["record"], Value::Null);
 
     let found = w.ok(&["search", "活着"]);
@@ -1455,7 +1490,7 @@ fn unmarked_books_are_added_by_id_isbn_or_link() {
     assert_eq!(added["summary"], json!({"applied": 2}));
     assert_eq!(w.live("21")["rating"]["value"], 5);
     let shown = w.ok(&["show", link]);
-    assert_eq!(shown["record"]["read_date"], "2020");
+    assert_eq!(shown["record"]["done_date"], "2020");
     assert_eq!(shown["other_editions"][0]["id"], "20");
 
     // 标记过别的版本时提醒，但不阻止。
@@ -1481,7 +1516,7 @@ fn unmarked_books_are_added_by_id_isbn_or_link() {
         2,
         "invalid_input",
     );
-    w.fails(&["set", "777", "--status", "done"], 2, "invalid_input");
+    w.fails(&["set", "777", "--status", "done"], 2, "not_found");
     let (code, _) = w.run(&["set", "9", "--rating", "5"]);
     assert_eq!(code, 5, "新增时要指定状态");
     w.ok(&["config", "set", "write_batch", "deny"]);
@@ -1554,4 +1589,243 @@ fn a_batch_search_that_stays_blocked_keeps_what_it_found() {
         csv.contains("没标记过的书") && csv.contains("还没有查"),
         "{csv}"
     );
+}
+
+/// 除了图书，还有一部电影、一部剧集、一张唱片和一个游戏，都已同步。
+fn world_with_every_kind() -> World {
+    let w = World::new();
+    {
+        let mut site = w.site.lock().unwrap();
+        let mut add = |id: &str, kind: &str, title: &str, interest: Value, fields: Value| {
+            let mut work = json!({"id": id, "type": kind, "title": title, "interest": interest});
+            let fields = fields.as_object().unwrap().clone();
+            work.as_object_mut().unwrap().extend(fields);
+            site.works.insert(id.into(), work);
+        };
+        let film = json!({
+            "directors": [{"name": "某导演"}], "actors": [{"name": "某演员"}],
+            "genres": ["科幻"], "countries": ["美国"], "pubdate": ["2010-07-16(美国)"],
+        });
+        add(
+            "51",
+            "movie",
+            "盗梦空间",
+            interest("mark", "", &[], "2016-01-01"),
+            film.clone(),
+        );
+        add(
+            "52",
+            "tv",
+            "某剧集",
+            interest("doing", "", &[], "2017-01-01"),
+            film.clone(),
+        );
+        add("53", "movie", "没标记过的电影", Value::Null, film);
+        add(
+            "61",
+            "music",
+            "范特西",
+            interest("done", "", &["流行"], "2018-01-01"),
+            json!({"singer": [{"name": "周杰伦"}], "publisher": ["BMG"], "genres": ["流行"]}),
+        );
+        add(
+            "71",
+            "game",
+            "空洞骑士",
+            interest("mark", "", &[], "2018-01-02"),
+            json!({"developers": ["Team Cherry"], "platforms": [{"cn_name": "PC"}]}),
+        );
+        add("81", "drama", "某舞台剧", Value::Null, json!({}));
+    }
+    w.ok(&["sync"]);
+    w
+}
+
+fn ids(data: &Value) -> Vec<&str> {
+    let records = data["records"].as_array().unwrap();
+    records.iter().map(|r| r["id"].as_str().unwrap()).collect()
+}
+
+#[test]
+fn every_kind_is_synced_filtered_and_counted() {
+    let w = world_with_every_kind();
+    let synced = w.ok(&["sync"]);
+    assert_eq!(synced["complete"], true);
+    assert_eq!(
+        synced["by_kind"],
+        json!({
+            "book": {"wish": 3, "done": 1}, "movie": {"wish": 1}, "tv": {"doing": 1},
+            "music": {"done": 1}, "game": {"wish": 1},
+        })
+    );
+    assert_eq!(w.ok(&["sync", "--kind", "影视"])["records"], 2);
+
+    assert_eq!(w.ok(&["list"])["total"], 8);
+    assert_eq!(ids(&w.ok(&["list", "--kind", "影视"])), ["52", "51"]);
+    assert_eq!(ids(&w.ok(&["list", "--kind", "tv,game"])), ["71", "52"]);
+    assert_eq!(ids(&w.ok(&["list", "--status", "想看"])), ["51"]);
+    assert_eq!(w.ok(&["list", "--status", "wish"])["total"], 5);
+    assert_eq!(ids(&w.ok(&["list", "--creator", "team"])), ["71"]);
+    assert_eq!(ids(&w.ok(&["list", "--query", "某演员"])), ["52", "51"]);
+    w.fails(&["list", "--kind", "电台"], 2, "invalid_input");
+
+    let film = &w.ok(&["show", "51"]);
+    assert_eq!(film["url"], "https://movie.douban.com/subject/51/");
+    assert_eq!(
+        (&film["work"]["creators"], &film["work"]["pubdate"]),
+        (&json!(["某导演"]), &json!("2010-07-16"))
+    );
+
+    let stats = w.ok(&["stats"]);
+    let names = |by: &str| -> Vec<String> {
+        let counts = stats["groups"][by]["counts"].as_array().unwrap();
+        let one = |c: &Value| format!("{} {}", c["name"].as_str().unwrap(), c["count"]);
+        counts.iter().map(one).collect()
+    };
+    assert_eq!(
+        names("kind"),
+        ["图书 4", "剧集 1", "游戏 1", "电影 1", "音乐 1"]
+    );
+    assert!(names("status").contains(&"在看 1".to_string()));
+    assert_eq!(names("actor"), ["某演员 2"], "没有演员的类型不计入");
+    let books = w.ok(&["stats", "--kind", "book"]);
+    assert!(books["groups"]["kind"].is_null() && books["groups"]["genre"].is_null());
+}
+
+#[test]
+fn each_kind_is_edited_with_its_own_words() {
+    let w = world_with_every_kind();
+    let accept = ["--on-date-change", "accept", "--apply"];
+    let set = |args: &[&str]| w.run(&[&["set"], args, &accept].concat());
+    for (id, status, path) in [
+        ("51", "看过", "/rexxar/api/v2/movie/51/done"),
+        ("52", "看过", "/rexxar/api/v2/tv/52/done"),
+        ("53", "想看", "/rexxar/api/v2/movie/53/mark"),
+        ("71", "在玩", "/rexxar/api/v2/game/71/doing"),
+        ("61", "done", "/rexxar/api/v2/music/61/done"),
+    ] {
+        let (code, out) = set(&[id, "--status", status, "--comment", "试"]);
+        assert_eq!(code, 0, "{out:#}");
+        assert_eq!(w.posts().last().unwrap().0, path);
+    }
+
+    let written = w.posts().len();
+    for (id, status, reason) in [
+        ("51", "读过", "看过"),
+        ("1", "看过", "读过"),
+        ("51", "在看", "没有“在看”"),
+    ] {
+        let (code, out) = set(&[id, "--status", status]);
+        assert_eq!(code, 5);
+        let error = out["data"]["rows"][0]["error"].as_str().unwrap();
+        assert!(error.contains(reason), "{error}");
+    }
+    assert!(
+        w.fails(&["show", "81"], 2, "invalid_input")
+            .contains("某舞台剧")
+    );
+    w.fails(&["set", "404", "--status", "done"], 2, "not_found");
+    assert_eq!(w.posts().len(), written);
+
+    w.ok(&["delete", "52", "--apply"]);
+    assert_eq!(w.live("52"), Value::Null);
+    let batch = w.ok(&["history", "--id", "52"])["writes"][0]["batch"].clone();
+    w.ok(&["undo", batch.as_str().unwrap(), "--apply"]);
+    assert_eq!(w.live("52")["status"], "done");
+}
+
+#[test]
+fn a_plan_can_mix_kinds() {
+    use calamine::Reader;
+    let w = world_with_every_kind();
+    w.ok(&["export", "-o", "all.xlsx"]);
+    let mut book = calamine::open_workbook_auto(w.path("all.xlsx")).unwrap();
+    let sheet = book.worksheet_range("修改清单").unwrap();
+    let head: Vec<String> = sheet
+        .rows()
+        .next()
+        .unwrap()
+        .iter()
+        .map(|c| c.to_string())
+        .collect();
+    for name in ["类型", "标题", "创作者", "完成日期"] {
+        assert!(head.contains(&name.to_string()), "{head:?}");
+    }
+    w.ok(&["export", "--kind", "影视", "-o", "films.xlsx"]);
+    let mut book = calamine::open_workbook_auto(w.path("films.xlsx")).unwrap();
+    let sheet = book.worksheet_range("修改清单").unwrap();
+    let head: Vec<String> = sheet
+        .rows()
+        .next()
+        .unwrap()
+        .iter()
+        .map(|c| c.to_string())
+        .collect();
+    for name in ["导演", "看过日期"] {
+        assert!(head.contains(&name.to_string()), "{head:?}");
+    }
+
+    // 没有写类型的，查出来再用；写了的直接用。
+    w.plan("ID,类型,新状态,看过日期\n1,,读过,\n51,电影,看过,2016-02\n53,,想看,\n71,游戏,玩过,\n");
+    let args = [
+        "import",
+        "plan.csv",
+        "--apply",
+        "--on-date-change",
+        "accept",
+    ];
+    assert_eq!(w.ok(&args)["summary"], json!({"applied": 4}));
+    assert_eq!(w.live("53")["status"], "mark");
+    assert_eq!(ids(&w.ok(&["list", "--status", "看过"])), ["51"]);
+    assert_eq!(w.ok(&["show", "51"])["record"]["done_date"], "2016-02");
+}
+
+#[test]
+fn films_are_found_by_either_title() {
+    let w = world_with_every_kind();
+    let found = w.ok(&["search", "剧集", "--kind", "movie"]);
+    assert_eq!(found["works"][0]["kind"], "tv");
+    assert_eq!(found["works"][0]["record"]["state"], Value::Null);
+    assert_eq!(found["works"][0]["record"]["status"], "doing");
+
+    // “想看”只能是影视，不必再写 --kind。
+    std::fs::write(w.path("films.txt"), "没标记过的电影\n盗梦空间\n").unwrap();
+    w.ok(&[
+        "search",
+        "--from",
+        "films.txt",
+        "--status",
+        "想看",
+        "-o",
+        "found.csv",
+    ]);
+    let csv = std::fs::read_to_string(w.path("found.csv")).unwrap();
+    assert!(csv.contains("想看"), "{csv}");
+    assert_eq!(
+        w.ok(&["import", "found.csv"])["summary"],
+        json!({"planned": 1})
+    );
+    let args = [
+        "search",
+        "--from",
+        "films.txt",
+        "--kind",
+        "book",
+        "--status",
+        "想看",
+    ];
+    w.fails(&args, 2, "invalid_input");
+}
+
+#[test]
+fn kinds_never_synced_are_pointed_out_once() {
+    let w = World::new();
+    let db = rusqlite::Connection::open(w.path("42.db")).unwrap();
+    let forget = "DELETE FROM meta WHERE key LIKE 'last_sync:%'";
+    assert_eq!(db.execute(forget, []).unwrap(), 3);
+    let notices = |args: &[&str]| w.run(args).1["notices"].to_string();
+    assert!(notices(&["list"]).contains("影视、音乐、游戏还没有同步过"));
+    assert!(!notices(&["list"]).contains("还没有同步过"));
+    assert!(notices(&["list", "--kind", "music"]).contains("音乐还没有同步过"));
+    assert!(!notices(&["list", "--kind", "book"]).contains("还没有同步过"));
 }

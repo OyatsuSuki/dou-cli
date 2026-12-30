@@ -1,8 +1,8 @@
-//! 归类：根据已批准的标签表和每本书的线索，给出候选标签。
+//! 归类：根据已批准的标签表和每个作品的线索，给出候选标签。
 //! 这里只做能写成规则的判断；主题是否合适由 agent 或用户决定。
 
 use crate::error::{Result, invalid};
-use crate::model::{Record, parse_tags};
+use crate::model::{Record, WorkKind, parse_tags};
 use serde::{Deserialize, Serialize};
 use whatlang::{Detector, Lang};
 
@@ -121,12 +121,16 @@ pub fn suggest(tags: &[Tag], record: &Record, details: &Details) -> Vec<Clue> {
 
 fn basis(tag: &Tag, record: &Record, details: &Details) -> Option<&'static str> {
     let mentioned = |text: &str| tag.is_mentioned_in(text);
-    if tag.group == Group::Person && record.authors.iter().any(|a| mentioned(a)) {
-        Some("作者")
+    if tag.group == Group::Person && record.creators.iter().any(|a| mentioned(a)) {
+        Some(record.kind.creator_label())
+    } else if tag.group == Group::Person && record.actors.iter().any(|a| mentioned(a)) {
+        Some("演员")
     } else if mentioned(&record.title) || mentioned(&details.subtitle) {
-        Some("书名")
+        Some("标题")
     } else if mentioned(&details.series) {
         Some("丛书")
+    } else if record.genres.iter().any(|g| tag.is_called(g)) {
+        Some("题材")
     } else if details.common_tags.iter().any(|t| tag.is_called(t)) {
         Some("常用标签")
     } else {
@@ -147,12 +151,15 @@ fn mentions(text: &str, name: &str) -> bool {
     })
 }
 
-/// 这个版本的语言。中文书返回 `None`，因为只标外文书；认不准时也返回 `None`。
+/// 图书这个版本的语言。中文书返回 `None`，因为只标外文书；认不准时也返回 `None`。
 fn language(record: &Record, details: &Details) -> Option<&'static str> {
+    if record.kind != WorkKind::Book {
+        return None;
+    }
     let title = format!("{} {}", record.title, details.subtitle);
     let is_kana = |c: char| ('\u{3041}'..='\u{30fa}').contains(&c);
     let is_han = |c: char| ('\u{4e00}'..='\u{9fff}').contains(&c);
-    if title.chars().any(is_kana) || record.authors.iter().any(|a| a.chars().any(is_kana)) {
+    if title.chars().any(is_kana) || record.creators.iter().any(|a| a.chars().any(is_kana)) {
         return Some("日语");
     }
     if title.chars().any(is_han) {
@@ -225,15 +232,15 @@ pub fn merge(tags: &[Tag], existing: &[String], picked: &[String]) -> Result<Vec
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::model::{EditState, Status, WorkKind};
+    use crate::model::{EditState, Status};
 
     fn book(title: &str, author: &str) -> Record {
         Record {
             kind: WorkKind::Book,
             id: "1".into(),
             title: title.into(),
-            authors: vec![author.into()],
-            press: Vec::new(),
+            creators: vec![author.into()],
+            publishers: Vec::new(),
             pubdate: String::new(),
             state: EditState {
                 status: Status::Done,
@@ -243,7 +250,9 @@ mod tests {
                 private: false,
             },
             marked_at: None,
-            read_date: None,
+            actors: Vec::new(),
+            genres: Vec::new(),
+            done_date: None,
         }
     }
 
@@ -298,6 +307,24 @@ mod tests {
         assert_eq!(tagged("System der Weltalter", "某人", &none), ["德语"]);
         assert_eq!(tagged("安達としまむら", "入間人間", &none), ["日语"]);
         assert!(tagged("善恶的彼岸", "[德] 尼采", &none).is_empty());
+    }
+
+    #[test]
+    fn films_are_tagged_by_genre_and_people_but_not_language() {
+        let film = Record {
+            kind: WorkKind::Movie,
+            actors: vec!["Schelling".into()],
+            genres: vec!["科幻".into()],
+            ..book("Der Himmel über Berlin", "某导演")
+        };
+        let table = [
+            Tag::new("谢林", Group::Person, "Schelling").unwrap(),
+            Tag::new("科幻", Group::Genre, "").unwrap(),
+            Tag::new("德语", Group::Language, "").unwrap(),
+        ];
+        let clues = suggest(&table, &film, &Details::default());
+        let found: Vec<_> = clues.iter().map(|c| (c.tag.as_str(), c.basis)).collect();
+        assert_eq!(found, [("谢林", "演员"), ("科幻", "题材")]);
     }
 
     #[test]

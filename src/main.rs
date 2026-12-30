@@ -10,8 +10,8 @@ use dou_cli::douban::{Douban, PAGE_SIZE};
 use dou_cli::error::{Error, Result, invalid};
 use dou_cli::login::login_by_qr;
 use dou_cli::model::{
-    EditState, Patch, Record, Reference, Status, Work, WorkKind, parse_read_date, parse_tags,
-    rev_of,
+    EditState, Patch, Record, Reference, SECTIONS, Status, StatusWord, Work, WorkKind,
+    parse_done_date, parse_tags, rev_of, section_label,
 };
 use dou_cli::paths::Paths;
 use dou_cli::plan::{self, Cells, Plan, UNSURE};
@@ -27,8 +27,6 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
-
-const KIND: WorkKind = WorkKind::Book;
 
 /// 删除和撤销按指定内容写入，不附带其他行为。
 const EXACT: Effects = Effects {
@@ -129,13 +127,13 @@ fn dispatch(app: &mut App, command: Command) -> Result<Output> {
             filter,
             by,
             limit,
-            min_books,
+            min_count,
         } => {
             let by = by
                 .iter()
                 .map(|b| Dimension::parse(b))
                 .collect::<Result<Vec<_>>>()?;
-            app.stats(&filter, by, limit, min_books)
+            app.stats(&filter, by, limit, min_count)
         }
         Command::Set {
             targets,
@@ -144,10 +142,10 @@ fn dispatch(app: &mut App, command: Command) -> Result<Output> {
             effects,
         } => app.set(&targets, edit, &write, &effects),
         Command::Delete { targets, write } => {
-            let ids = app.resolve(&targets)?;
-            let changes = ids
+            let changes = app
+                .resolve(&targets)?
                 .iter()
-                .map(|id| exact_change(id, "", None, None))
+                .map(|(kind, id)| exact_change(*kind, id, "", None, None))
                 .collect();
             app.write("write_delete", changes, &write, EXACT, true)
         }
@@ -162,9 +160,9 @@ fn dispatch(app: &mut App, command: Command) -> Result<Output> {
             let mut writes = app.store()?.writes(batch.as_deref(), id.as_deref())?;
             let total = writes.len();
             writes.truncate(limit);
-            let mut table = new_table(&["批次", "时间", "ID", "书名", "结果", "改动"]);
+            let mut table = new_table(&["批次", "时间", "ID", "标题", "结果", "改动"]);
             for w in &writes {
-                let change = describe(w.before.as_ref(), w.after.as_ref());
+                let change = describe(w.kind, w.before.as_ref(), w.after.as_ref());
                 table.add_row([&w.batch, &w.at, &w.id, &w.title, &w.outcome, &change]);
             }
             let mut out: Output = json!({"total": total, "writes": writes}).into();
@@ -172,10 +170,11 @@ fn dispatch(app: &mut App, command: Command) -> Result<Output> {
             Ok(out)
         }
         Command::Tag(command) => app.tag(command),
-        Command::Sync { details } => {
-            let mut out = app.sync()?;
+        Command::Sync { kinds, details } => {
+            let kinds = kinds.parse()?;
+            let mut out = app.sync(&kinds)?;
             if details {
-                out.data["details"] = app.collect_details()?;
+                out.data["details"] = app.collect_details(&kinds)?;
             }
             Ok(out)
         }
@@ -227,68 +226,107 @@ impl App {
         Ok(json!({"logged_out": removed}).into())
     }
 
-    fn sync(&self) -> Result<Output> {
+    /// 逐个栏目同步，每完成一个就保存，中途失败不影响已经取到的。
+    fn sync(&self, kinds: &[WorkKind]) -> Result<Output> {
+        let mut store = self.store()?;
+        let mut notices = Vec::new();
+        let mut by_kind: BTreeMap<&str, BTreeMap<&str, usize>> = BTreeMap::new();
+        let (mut added, mut updated, mut removed, mut count) = (0, 0, 0, 0);
+        for (section, _) in sections(kinds) {
+            let (records, problems) = self.fetch_section(section)?;
+            let changes = store.save_sync(section, &records, problems.is_empty())?;
+            added += changes.added;
+            updated += changes.updated;
+            removed += changes.removed;
+            count += records.len();
+            for r in &records {
+                let by_status = by_kind.entry(r.kind.as_str()).or_default();
+                *by_status.entry(r.state.status.as_str()).or_default() += 1;
+            }
+            notices.extend(problems);
+        }
+        let mut out: Output = json!({
+            "complete": notices.is_empty(),
+            "records": count,
+            "by_kind": by_kind,
+            "added": added,
+            "updated": updated,
+            "removed": removed,
+        })
+        .into();
+        out.notices = notices;
+        Ok(out)
+    }
+
+    /// 一个栏目的全部记录，以及没能取全的说明。
+    fn fetch_section(&self, section: &str) -> Result<(Vec<Record>, Vec<String>)> {
         let douban = self.douban()?;
         let mut records: BTreeMap<String, Record> = BTreeMap::new();
-        let mut notices = Vec::new();
+        let mut problems = Vec::new();
+        // 影视里只有剧集有“在看”，说法与电影相同。
+        let (_, kinds) = sections(&[])
+            .find(|s| s.0 == section)
+            .unwrap_or(SECTIONS[0]);
         for status in Status::ALL {
-            // 翻页期间列表变化会让同一本书出现两次，所以按 ID 计数。
+            let label = status.label(kinds[0]);
+            // 翻页期间列表变化会让同一个作品出现两次，所以按 ID 计数。
             let (mut start, mut ids, mut short_pages) = (0, BTreeSet::new(), Vec::new());
             let total = loop {
-                let page = douban.my_records(KIND, status, start)?;
+                let page = douban.my_records(section, status, start)?;
                 if page.records.len() < PAGE_SIZE.min(page.total.saturating_sub(start)) {
                     short_pages.push(start);
                 }
                 ids.extend(page.records.iter().map(|r| r.id.clone()));
                 records.extend(page.records.into_iter().map(|r| (r.id.clone(), r)));
                 start += PAGE_SIZE;
-                eprintln!("{}：{}/{}", status.label(), ids.len(), page.total);
+                eprintln!("{label}：{}/{}", ids.len(), page.total);
                 if start >= page.total {
                     break page.total;
                 }
             };
             let mut got = ids.len();
             let mut problem = String::new();
-            match find_omitted(&douban, status, &short_pages, &records) {
+            match find_omitted(&douban, section, status, &short_pages, &records) {
                 Ok(found) => {
                     got += found.len();
                     for record in found {
-                        eprintln!("{}：补上列表漏掉的《{}》", status.label(), record.title);
+                        eprintln!("{label}：补上列表漏掉的《{}》", record.title);
                         records.insert(record.id.clone(), record);
                     }
                 }
                 Err(e) => problem = format!("（查找时出错：{e}）"),
             }
             if got < total {
-                notices.push(format!(
-                    "“{}”应有 {total} 条，只取到 {got} 条{problem}；本次不更新“已移除”状态",
-                    status.label()
+                problems.push(format!(
+                    "“{label}”应有 {total} 条，只取到 {got} 条{problem}；本次不更新“已移除”状态"
                 ));
             }
         }
-        let complete = notices.is_empty();
-        let records: Vec<Record> = records.into_values().collect();
-        let counts = self.store()?.save_sync(KIND, &records, complete)?;
-        let by_status: BTreeMap<_, _> = Status::ALL
-            .iter()
-            .map(|s| {
-                (
-                    s.as_str(),
-                    records.iter().filter(|r| r.state.status == *s).count(),
-                )
-            })
-            .collect();
-        let mut out: Output = json!({
-            "complete": complete,
-            "records": records.len(),
-            "by_status": by_status,
-            "added": counts.added,
-            "updated": counts.updated,
-            "removed": counts.removed,
-        })
-        .into();
-        out.notices = notices;
-        Ok(out)
+        Ok((records.into_values().collect(), problems))
+    }
+
+    /// 涉及的栏目里还没有同步过的。
+    fn unsynced(&self, store: &Store, kinds: &[WorkKind]) -> Result<Vec<&'static str>> {
+        let mut unsynced = Vec::new();
+        for (section, _) in sections(kinds) {
+            if store.last_sync(section)?.is_none() {
+                unsynced.push(section_label(section));
+            }
+        }
+        Ok(unsynced)
+    }
+
+    /// 结果缺了还没同步过的类型时说明一下；没有指明类型的，只说一次。
+    fn unsynced_notice(&self, store: &Store, filter: &FilterArgs) -> Result<Option<String>> {
+        let kinds = filter.kinds.parse()?;
+        let unsynced = self.unsynced(store, &kinds)?;
+        if unsynced.is_empty() || (kinds.is_empty() && !store.first_time("unsynced")?) {
+            return Ok(None);
+        }
+        let unsynced = unsynced.join("、");
+        Ok(Some(format!(
+            "{unsynced}还没有同步过，结果里不包括。运行 dou sync 可以同步全部类型"
+        )))
     }
 
     fn select(&self, args: &FilterArgs) -> Result<Vec<Record>> {
@@ -301,67 +339,80 @@ impl App {
             }
         }
         let filter = Filter {
-            status: args.status.as_deref().map(Status::parse).transpose()?,
+            kinds: args.kinds.parse()?,
+            status: args.status.as_deref().map(StatusWord::parse).transpose()?,
             tag: args.tag.clone(),
             untagged: args.untagged,
             query: args.query.clone(),
             marked_before: args.marked_before.clone(),
             marked_after: args.marked_after.clone(),
-            author: args.author.clone(),
-            press: args.press.clone(),
+            creator: args.creator.clone(),
+            publisher: args.publisher.clone(),
             rating: args.rating.as_deref().map(plan::parse_rating).transpose()?,
             min_rating: args.min_rating,
             commented: (args.commented || args.uncommented).then_some(args.commented),
         };
         let store = self.store()?;
-        if store.last_sync()?.is_none() && store.records(KIND)?.is_empty() {
+        let mut records = store.records()?;
+        if records.is_empty() && !self.unsynced(&store, &filter.kinds)?.is_empty() {
             return invalid("本地还没有记录，请先运行 dou sync");
         }
-        let mut records = store.records(KIND)?;
         records.retain(|r| filter.matches(r));
         Ok(records)
     }
 
-    /// 把命令行里的 ID、ISBN 和链接统一成作品 ID。
-    fn resolve(&self, targets: &[String]) -> Result<Vec<String>> {
-        let mut ids: Vec<String> = Vec::new();
+    fn kind_of(&self, store: &Store, id: &str) -> Result<WorkKind> {
+        match store.record(id)? {
+            Some(record) => Ok(record.kind),
+            None => self.douban()?.kind_of(id),
+        }
+    }
+
+    /// 把命令行里的 ID、ISBN 和链接统一成类型和作品 ID。
+    fn resolve(&self, targets: &[String]) -> Result<Vec<(WorkKind, String)>> {
+        let store = self.store()?;
+        let mut works: Vec<(WorkKind, String)> = Vec::new();
         for target in targets {
-            let id = match Reference::parse(target)? {
-                Reference::Id(id) => id,
-                Reference::Isbn(isbn) => match &self.douban()?.search(&isbn, 0)?.0[..] {
-                    [work] => work.id.clone(),
-                    [] => return invalid(format!("豆瓣上没有 ISBN 为 {target} 的书")),
-                    // 例如一套书的全本和各分册。
-                    works => {
-                        let one =
-                            |w: &Work| format!("《{}》（{}，ID {}）", w.title, w.edition(), w.id);
-                        let list: Vec<_> = works.iter().map(one).collect();
-                        return invalid(format!(
-                            "ISBN {target} 对应 {} 本书，请改用其中一本的 ID：{}",
-                            works.len(),
-                            list.join("、")
-                        ));
+            let work = match Reference::parse(target)? {
+                Reference::Id(id) => (self.kind_of(&store, &id)?, id),
+                Reference::Isbn(isbn) => {
+                    match &self.douban()?.search(WorkKind::Book, &isbn, 0)?.0[..] {
+                        [work] => (work.kind, work.id.clone()),
+                        [] => return invalid(format!("豆瓣上没有 ISBN 为 {target} 的书")),
+                        // 例如一套书的全本和各分册。
+                        works => {
+                            let one = |w: &Work| {
+                                format!("《{}》（{}，ID {}）", w.title, w.edition(), w.id)
+                            };
+                            let list: Vec<_> = works.iter().map(one).collect();
+                            return invalid(format!(
+                                "ISBN {target} 对应 {} 本书，请改用其中一本的 ID：{}",
+                                works.len(),
+                                list.join("、")
+                            ));
+                        }
                     }
-                },
+                }
             };
-            if !ids.contains(&id) {
-                ids.push(id);
+            if !works.contains(&work) {
+                works.push(work);
             }
         }
-        Ok(ids)
+        Ok(works)
     }
 
     fn show(&self, target: &str, raw: bool) -> Result<Output> {
-        let id = &self.resolve(&[target.to_string()])?[0];
+        let (kind, id) = &self.resolve(&[target.to_string()])?[0];
+        let kind = *kind;
         let douban = self.douban()?;
-        let work = douban.work(KIND, id)?;
-        let mut record = douban.my_record(KIND, id)?.1;
+        let work = douban.work(kind, id)?;
+        let mut record = douban.my_record(kind, id)?.1;
         let store = self.store()?;
         if let Some(record) = &mut record {
-            record.read_date = store.record(KIND, id)?.and_then(|r| r.read_date);
+            record.done_date = store.record(id)?.and_then(|r| r.done_date);
         }
         let editions: Vec<Record> = store
-            .records(KIND)?
+            .records()?
             .into_iter()
             .filter(|r| r.id != *id && r.work().is_edition_of(&work))
             .collect();
@@ -372,13 +423,17 @@ impl App {
             .map(|r| format!("{r}（{} 人）", work.rating_count));
         for (name, value) in [
             ("ID", id.clone()),
-            ("书名", work.title.clone()),
+            ("类型", kind.label().into()),
+            ("标题", work.title.clone()),
             ("版本", work.edition()),
             ("丛书", work.series.clone()),
+            ("演员", work.actors.join("、")),
+            ("题材", work.genres.join("、")),
+            ("平台", work.platforms.join("、")),
             ("豆瓣评分", rating.unwrap_or_default()),
             (
                 "我的记录",
-                state.map_or("没有标记过".into(), describe_state),
+                state.map_or("没有标记过".into(), |s| describe_state(kind, s)),
             ),
             ("标记过的其他版本", list_records(&editions)),
             ("简介", work.intro.clone()),
@@ -388,17 +443,17 @@ impl App {
             }
         }
         let mut out: Output = json!({
-            "work": work, "url": work_url(id), "record": record, "other_editions": editions,
+            "work": work, "url": work_url(kind, id), "record": record, "other_editions": editions,
         })
         .into();
         out.table = Some(table);
         if raw {
             // 表单只是参考，读不到也不影响查看记录。
-            let form = match douban.mark_form(id) {
+            let form = match douban.mark_form(kind, id) {
                 Ok(html) => json!({"fields": form_fields(&html), "html": html}),
                 Err(e) => json!({"error": e.to_string()}),
             };
-            out.data["raw"] = json!({"interest": douban.raw_interest(KIND, id)?, "form": form});
+            out.data["raw"] = json!({"interest": douban.raw_interest(kind, id)?, "form": form});
         }
         Ok(out)
     }
@@ -423,7 +478,7 @@ impl App {
         let store = self.store()?;
         let mut rows = json!(shown);
         if with_details {
-            let (tags, details) = (store.tags()?, store.details(KIND)?);
+            let (tags, details) = (store.tags()?, store.details()?);
             for (row, record) in rows.as_array_mut().into_iter().flatten().zip(&shown) {
                 let known = details.get(&record.id);
                 let suggested =
@@ -432,14 +487,19 @@ impl App {
                 row["suggested_tags"] = json!(suggested);
             }
         }
+        let mut last_sync = BTreeMap::new();
+        for (section, _) in SECTIONS {
+            last_sync.insert(section, store.last_sync(section)?);
+        }
         let mut out: Output = json!({
             "total": total,
             "returned": shown.len(),
-            "last_sync": store.last_sync()?,
+            "last_sync": last_sync,
             "records": rows,
         })
         .into();
         out.table = Some(record_table(&shown));
+        out.notices.extend(self.unsynced_notice(&store, filter)?);
         Ok(out)
     }
 
@@ -451,9 +511,14 @@ impl App {
             let text = serde_json::to_string_pretty(&records)?;
             self.save(output, "", |_| Ok(text.into_bytes()))?
         } else {
-            let status = filter.status.as_deref().map(Status::parse).transpose()?;
+            let status = filter
+                .status
+                .as_deref()
+                .map(StatusWord::parse)
+                .transpose()?;
+            let name = status.map_or("all", |s| s.status.as_str());
             let rows: Vec<Cells> = records.iter().map(plan::record_cells).collect();
-            self.save_plan(output, status.map_or("all", Status::as_str), &rows)?
+            self.save_plan(output, name, &rows)?
         };
         Ok(json!({"file": file, "records": records.len()}).into())
     }
@@ -497,15 +562,16 @@ impl App {
         filter: &FilterArgs,
         by: Vec<Dimension>,
         limit: usize,
-        min_books: usize,
+        min_count: usize,
     ) -> Result<Output> {
         let records = self.select(filter)?;
         let store = self.store()?;
-        let (tags, details) = (store.tags()?, store.details(KIND)?);
+        let (tags, details) = (store.tags()?, store.details()?);
         if by.contains(&Dimension::CommonTag) && details.is_empty() {
             return invalid("还没有收集过常用标签，请先运行 dou sync --details");
         }
-        let by = if by.is_empty() {
+        let is_overview = by.is_empty();
+        let by = if is_overview {
             Dimension::OVERVIEW.to_vec()
         } else {
             by
@@ -519,18 +585,25 @@ impl App {
             (average * 100.0).round() / 100.0
         });
 
-        let mut table = new_table(&["统计", "名称", "本数"]);
+        let mut table = new_table(&["统计", "名称", "数量"]);
         let mut groups = serde_json::Map::new();
         for dimension in &by {
             let mut counts = stats::count(&records, *dimension, &tags, &details);
-            counts.retain(|c| c.books >= min_books);
+            // 概览里不列没有意义的维度，例如只有一种类型，或都没有标签。
+            if is_overview
+                && (counts.iter().all(|c| c.name == stats::NONE)
+                    || (*dimension == Dimension::Kind && counts.len() == 1))
+            {
+                continue;
+            }
+            counts.retain(|c| c.count >= min_count);
             let distinct = counts.len();
             if limit > 0 {
                 counts.truncate(limit);
             }
             for (i, c) in counts.iter().enumerate() {
                 let label = if i == 0 { dimension.label() } else { "" };
-                table.add_row([label, &c.name, &c.books.to_string()]);
+                table.add_row([label, &c.name, &c.count.to_string()]);
             }
             groups.insert(
                 dimension.name().into(),
@@ -538,11 +611,12 @@ impl App {
             );
         }
         let mut out: Output = json!({
-            "books": records.len(), "rated": ratings.len(), "average_rating": average,
+            "records": records.len(), "rated": ratings.len(), "average_rating": average,
             "groups": groups,
         })
         .into();
         out.table = Some(table);
+        out.notices.extend(self.unsynced_notice(&store, filter)?);
         if by
             .iter()
             .any(|d| matches!(d, Dimension::Year | Dimension::Month))
@@ -559,22 +633,22 @@ impl App {
                 .collect();
             let unclear = records
                 .iter()
-                .filter(|r| r.read_date.is_none())
+                .filter(|r| r.done_date.is_none())
                 .filter(|r| changed.contains(&(r.id.clone(), r.marked_at.clone())))
                 .count();
             if unclear > 0 {
                 out.notices.push(format!(
-                    "年份和月份优先用“读过日期”，没填的用标记日期。其中 {unclear} 本的标记日期是用 dou 改状态那天，不一定是读完的时间；可以在清单里补填“读过日期”"
+                    "年份和月份优先用填写过的完成日期，没填的用标记日期。其中 {unclear} 条的标记日期是用 dou 改状态那天，不一定是读完或看完的时间；可以在清单里补填日期"
                 ));
             }
         }
         Ok(out)
     }
 
-    fn list_tags(&self) -> Result<Output> {
+    fn list_tags(&self, kinds: &[WorkKind]) -> Result<Output> {
         let mut counts: BTreeMap<String, usize> = BTreeMap::new();
         let mut untagged = 0;
-        for record in self.store()?.records(KIND)? {
+        for record in of_kinds(self.store()?.records()?, kinds) {
             untagged += usize::from(record.state.tags.is_empty());
             for tag in record.state.tags {
                 *counts.entry(tag).or_default() += 1;
@@ -619,16 +693,17 @@ impl App {
 
     fn import(&self, file: &Path, write: &WriteArgs, effects: &EffectArgs) -> Result<Output> {
         let file = &self.find_file(file)?;
+        let store = self.store()?;
         let Plan {
             mut changes,
             by_color,
-        } = plan::read_plan_file(file)?;
-        let store = self.store()?;
-        if store.last_sync()?.is_none() {
-            return invalid("本地还没有记录，请先运行 dou sync");
+        } = plan::read_plan_file(file, |id| self.kind_of(&store, id))?;
+        let kinds: Vec<WorkKind> = changes.iter().map(|c| c.kind).collect();
+        if let [section, ..] = self.unsynced(&store, &kinds)?[..] {
+            return invalid(format!("本地还没有{section}记录，请先运行 dou sync"));
         }
         for change in &mut changes {
-            let local = store.record(KIND, &change.id)?;
+            let local = store.record(&change.id)?;
             let rev = || rev_of(local.as_ref().map(|r| &r.state));
             change.expect_rev.get_or_insert_with(rev);
         }
@@ -636,7 +711,7 @@ impl App {
         let mut out = self.write("write_batch", changes, write, effects, false)?;
         if by_color > 0 {
             out.notices.push(format!(
-                "有 {by_color} 本按“新状态”格子的颜色识别：绿色为读过，蓝色为在读"
+                "有 {by_color} 条按“新状态”格子的颜色识别：绿色为读过（看过、听过、玩过），蓝色为在读"
             ));
         }
         Ok(out)
@@ -650,27 +725,27 @@ impl App {
         effects: &EffectArgs,
     ) -> Result<Output> {
         let patch = Patch {
-            status: edit.status.as_deref().map(Status::parse).transpose()?,
+            status: edit.status.as_deref().map(StatusWord::parse).transpose()?,
             rating: edit.rating.as_deref().map(plan::parse_rating).transpose()?,
             comment: edit.comment,
             tags: edit.tags.as_deref().map(parse_tags),
             private: (edit.private || edit.public).then_some(edit.private),
         };
-        let read_date = edit.read_date.as_deref().map(parse_read_date).transpose()?;
-        if patch.is_empty() && read_date.is_none() {
+        let done_date = edit.done_date.as_deref().map(parse_done_date).transpose()?;
+        if patch.is_empty() && done_date.is_none() {
             return invalid("没有指定要修改的内容");
         }
         let effects = self.effects(effects)?;
         let changes: Vec<Change> = self
             .resolve(targets)?
             .into_iter()
-            .map(|id| Change {
-                kind: KIND,
+            .map(|(kind, id)| Change {
+                kind,
                 id,
                 title: String::new(),
                 expect_rev: None,
                 target: Target::Patch(patch.clone()),
-                read_date: read_date.clone(),
+                done_date: done_date.clone(),
                 broadcast: None,
             })
             .collect();
@@ -683,14 +758,16 @@ impl App {
 
     fn tag(&self, command: TagCommand) -> Result<Output> {
         match command {
-            TagCommand::List => self.list_tags(),
+            TagCommand::List { kinds } => self.list_tags(&kinds.parse()?),
             TagCommand::Export {
                 from,
-                min_books,
+                kinds,
+                min_count,
                 output,
             } => {
                 let store = self.store()?;
-                let (records, details) = (store.records(KIND)?, store.details(KIND)?);
+                let records = of_kinds(store.records()?, &kinds.parse()?);
+                let details = store.details()?;
                 let proposed = match &from {
                     Some(file) => tagtable::read_proposal(file)?,
                     None => tagtable::common_tags(&records, &details)
@@ -700,13 +777,13 @@ impl App {
                         .collect(),
                 };
                 let (rows, too_few) =
-                    tagtable::candidates(&store.tags()?, proposed, &records, &details, min_books)?;
+                    tagtable::candidates(&store.tags()?, proposed, &records, &details, min_count)?;
                 if rows.is_empty() {
                     return invalid("没有候选标签。请先运行 dou sync --details 收集线索");
                 }
                 let file = self.save(output, "tags", |_| tagtable::write_xlsx(&rows))?;
                 Ok(json!({
-                    "file": file, "tags": rows, "too_few_books": too_few,
+                    "file": file, "tags": rows, "too_few": too_few,
                 })
                 .into())
             }
@@ -724,18 +801,19 @@ impl App {
         }
     }
 
-    fn collect_details(&self) -> Result<Value> {
+    fn collect_details(&self, kinds: &[WorkKind]) -> Result<Value> {
         let store = self.store()?;
-        let known = store.details(KIND)?;
-        let mut records = store.records(KIND)?;
+        let known = store.details()?;
+        let mut records = of_kinds(store.records()?, kinds);
         let total = records.len();
         records.retain(|r| !known.contains_key(&r.id));
+        let already_had = total - records.len();
         let douban = self.douban()?;
         let (mut collected, mut failed) = (0, Vec::new());
         for (done, record) in (1..).zip(&records) {
-            match douban.details(KIND, &record.id) {
+            match douban.details(record.kind, &record.id) {
                 Ok(details) => {
-                    store.save_details(KIND, &record.id, &details)?;
+                    store.save_details(record.kind, &record.id, &details)?;
                     collected += 1;
                 }
                 Err(e) if e.is_local_to_work() => {
@@ -744,7 +822,7 @@ impl App {
                     );
                 }
                 Err(e) => {
-                    eprintln!("已保存 {collected} 本，重新运行会从这里继续");
+                    eprintln!("已保存 {collected} 条，重新运行会从这里继续");
                     return Err(e);
                 }
             }
@@ -753,7 +831,7 @@ impl App {
             }
         }
         Ok(json!({
-            "books": total, "collected": collected, "already_had": known.len(), "failed": failed,
+            "records": total, "collected": collected, "already_had": already_had, "failed": failed,
         }))
     }
 
@@ -765,7 +843,7 @@ impl App {
     ) -> Result<Output> {
         let mut records = self.select(filter)?;
         let store = self.store()?;
-        let (tags, details) = (store.tags()?, store.details(KIND)?);
+        let (tags, details) = (store.tags()?, store.details()?);
         if tags.is_empty() {
             return invalid(
                 "还没有批准过标签。请先用 dou tag export 导出标签表，勾选后运行 dou tag import",
@@ -825,7 +903,7 @@ impl App {
         }
         let file = self.save_plan(output, "tagged", &rows)?;
         Ok(json!({
-            "file": file, "books": records.len(),
+            "file": file, "records": records.len(),
             "to_check": unsure, "untagged": untagged, "usage": usage,
         })
         .into())
@@ -862,7 +940,7 @@ impl App {
             .filter(|w| w.outcome != "failed")
             .map(|w| {
                 let written = rev_of(w.after.as_ref());
-                exact_change(&w.id, &w.title, w.before, Some(written))
+                exact_change(w.kind, &w.id, &w.title, w.before, Some(written))
             })
             .collect();
         if changes.is_empty() {
@@ -919,7 +997,7 @@ impl App {
         }
 
         let local: BTreeMap<String, Record> = store
-            .records(KIND)?
+            .records()?
             .into_iter()
             .map(|r| (r.id.clone(), r))
             .collect();
@@ -936,9 +1014,7 @@ impl App {
             douban
                 .my_record(change.kind, &change.id)
                 .map_err(|e| match e {
-                    Error::Api { status: 404, .. } => {
-                        Error::Invalid(format!("豆瓣上没有 ID 为 {} 的书", change.id))
-                    }
+                    Error::Api { status: 404, .. } => Error::NotFound(change.id.clone()),
                     e => e,
                 })
         })?;
@@ -1017,20 +1093,32 @@ fn pub_order(pubdate: &str) -> Vec<u32> {
         .collect()
 }
 
-/// 逐本读取网页列表里有、列表接口却漏掉的记录。
+/// 命令涉及的栏目；没有指明类型时为全部。
+fn sections(kinds: &[WorkKind]) -> impl Iterator<Item = (&'static str, &'static [WorkKind])> {
+    (SECTIONS.into_iter())
+        .filter(move |(_, all)| kinds.is_empty() || all.iter().any(|k| kinds.contains(k)))
+}
+
+fn of_kinds(mut records: Vec<Record>, kinds: &[WorkKind]) -> Vec<Record> {
+    records.retain(|r| kinds.is_empty() || kinds.contains(&r.kind));
+    records
+}
+
+/// 逐条读取网页列表里有、列表接口却漏掉的记录。
 fn find_omitted(
     douban: &Douban,
+    section: &str,
     status: Status,
     short_pages: &[usize],
     known: &BTreeMap<String, Record>,
 ) -> Result<Vec<Record>> {
     let mut found: Vec<Record> = Vec::new();
     for start in short_pages {
-        for id in douban.web_list_ids(status, *start)? {
+        for id in douban.web_list_ids(section, status, *start)? {
             if known.contains_key(&id) || found.iter().any(|r| r.id == id) {
                 continue;
             }
-            let record = douban.my_record(KIND, &id)?.1;
+            let record = douban.my_record(douban.kind_of(&id)?, &id)?.1;
             found.extend(record.filter(|r| r.state.status == status));
         }
     }
@@ -1062,7 +1150,7 @@ fn new_tags(
         .collect()
 }
 
-/// 要新增的书已经标记过别的版本时，提醒用户，但不阻止。
+/// 要新增的作品已经标记过别的版本时，提醒用户，但不阻止。
 fn other_editions(preview: &Report, local: &BTreeMap<String, Record>) -> Vec<String> {
     let added = preview.rows.iter().filter(|r| r.after.is_some());
     added
@@ -1085,25 +1173,26 @@ fn other_editions(preview: &Report, local: &BTreeMap<String, Record>) -> Vec<Str
 }
 
 fn exact_change(
+    kind: WorkKind,
     id: &str,
     title: &str,
     target: Option<EditState>,
     expect_rev: Option<String>,
 ) -> Change {
     Change {
-        kind: KIND,
+        kind,
         id: id.into(),
         title: title.into(),
         expect_rev,
         target: Target::Exact(target),
-        read_date: None,
+        done_date: None,
         broadcast: None,
     }
 }
 
 fn first_time_notice(key: &str) -> String {
     let what = match key {
-        "write_single" => "单本修改",
+        "write_single" => "单条修改",
         "write_batch" => "批量修改和撤销",
         _ => "删除记录",
     };

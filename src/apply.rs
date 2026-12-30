@@ -16,7 +16,7 @@ pub struct Change {
     /// 只有现状与此版本标记一致时才写入；`NO_RECORD` 表示应当还没有记录。
     pub expect_rev: Option<String>,
     pub target: Target,
-    pub read_date: Option<String>,
+    pub done_date: Option<String>,
     /// 这一项是否发广播；`None` 按 `Effects` 处理。
     pub broadcast: Option<bool>,
 }
@@ -48,6 +48,7 @@ pub enum Outcome {
 
 #[derive(Debug, Serialize)]
 pub struct Row {
+    pub kind: WorkKind,
     pub id: String,
     pub title: String,
     /// 新增记录时附上作品信息，用来核对版本。
@@ -59,7 +60,7 @@ pub struct Row {
     /// 写入时是否发广播。
     pub broadcast: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub read_date: Option<String>,
+    pub done_date: Option<String>,
     pub marked_at_before: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub marked_at_after: Option<String>,
@@ -68,7 +69,7 @@ pub struct Row {
 }
 
 impl Row {
-    /// 已有记录的书只需要书名；新增的书留下完整信息，供核对版本。
+    /// 已有记录的只需要标题；新增的留下完整信息，供核对版本。
     fn set_work(&mut self, mut work: Work) {
         self.title = work.title.clone();
         work.intro.clear();
@@ -232,7 +233,7 @@ impl Engine<'_> {
             Step::Skip(outcome) => {
                 row.outcome = outcome;
                 if outcome == Outcome::Unchanged {
-                    self.save_read_date(change)?;
+                    self.save_done_date(change)?;
                 }
                 return Ok(());
             }
@@ -285,8 +286,8 @@ impl Engine<'_> {
             Ok(now) => {
                 row.outcome = Outcome::Applied;
                 row.marked_at_after = now.as_ref().and_then(|r| r.marked_at.clone());
-                self.store.finish_write(seq, kind, id, now.as_ref())?;
-                self.save_read_date(change)
+                self.store.finish_write(seq, id, now.as_ref())?;
+                self.save_done_date(change)
             }
             Err(e) => {
                 self.store.fail_write(seq, "unverified", &e.to_string())?;
@@ -318,14 +319,14 @@ impl Engine<'_> {
         }
     }
 
-    /// 单本的选择优先于整批的设置。
+    /// 单条的选择优先于整批的设置。
     fn broadcasts(&self, change: &Change) -> bool {
         change.broadcast.unwrap_or(self.effects.broadcast)
     }
 
-    fn save_read_date(&self, change: &Change) -> Result<()> {
-        match &change.read_date {
-            Some(date) => self.store.save_read_date(change.kind, &change.id, date),
+    fn save_done_date(&self, change: &Change) -> Result<()> {
+        match &change.done_date {
+            Some(date) => self.store.save_done_date(change.kind, &change.id, date),
             None => Ok(()),
         }
     }
@@ -354,10 +355,11 @@ impl Engine<'_> {
             Target::Exact(exact) => return Ok(exact.clone()),
             Target::Patch(patch) => patch,
         };
-        let mut after = patch.apply(before)?;
-        let read_date = change.read_date.as_deref();
-        if read_date.is_some() && after.status != Status::Done {
-            return Err(Error::Invalid("只有状态是“读过”时才能填写读过日期".into()));
+        let mut after = patch.apply(change.kind, before)?;
+        let done_date = change.done_date.as_deref();
+        if done_date.is_some() && after.status != Status::Done {
+            let done = Status::Done.label(change.kind);
+            return Err(Error::Invalid(format!("只有状态是“{done}”时才能填写日期")));
         }
         let old = before.filter(|b| b.status != after.status);
         // 豆瓣的时间线里每个状态各有短评，旧短评留在旧状态下。
@@ -368,13 +370,13 @@ impl Engine<'_> {
             && let Some(before) = old
             && let Some(marked) = marked_at.and_then(|t| t.get(..10))
         {
-            let read = read_date
-                .map(|d| format!("，读过于 {d}"))
+            let read = done_date
+                .map(|d| format!("，{}于 {d}", Status::Done.label(change.kind)))
                 .unwrap_or_default();
             after.comment = format!(
                 "{} （{}于 {marked}{read}）",
                 after.comment,
-                before.status.label()
+                before.status.label(change.kind)
             )
             .trim()
             .to_string();
@@ -411,6 +413,7 @@ fn same(a: Option<&EditState>, b: Option<&EditState>) -> bool {
 
 fn new_row(change: &Change, before: Option<&Record>) -> Row {
     Row {
+        kind: change.kind,
         id: change.id.clone(),
         title: change.title.clone(),
         work: None,
@@ -418,7 +421,7 @@ fn new_row(change: &Change, before: Option<&Record>) -> Row {
         before: before.map(|r| r.state.clone()),
         after: None,
         broadcast: false,
-        read_date: change.read_date.clone(),
+        done_date: change.done_date.clone(),
         marked_at_before: before.and_then(|r| r.marked_at.clone()),
         marked_at_after: None,
         error: None,

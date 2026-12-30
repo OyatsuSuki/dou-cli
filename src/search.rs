@@ -2,10 +2,10 @@
 
 use crate::cli::SearchArgs;
 use crate::output::{Output, describe_state, list_records, new_table, work_url};
-use crate::{App, KIND, check_overwrite};
+use crate::{App, check_overwrite};
 use dou_cli::douban::Douban;
 use dou_cli::error::{Error, Result, invalid};
-use dou_cli::model::{Record, Reference, Status, Work, bare_title};
+use dou_cli::model::{Record, Reference, StatusWord, Work, WorkKind, bare_title, section_label};
 use dou_cli::plan::{self, Cells, UNSURE};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
@@ -22,41 +22,46 @@ impl App {
     pub fn search(&self, args: SearchArgs) -> Result<Output> {
         let store = self.store()?;
         let marked: Records = store
-            .records(KIND)?
+            .records()?
             .into_iter()
             .map(|r| (r.id.clone(), r))
             .collect();
+        let status = args.status.as_deref().map(StatusWord::parse).transpose()?;
+        let kind = search_kind(args.kind.as_deref(), status)?;
         let mut out = match args.from.clone() {
-            Some(file) => self.search_many(&file, args, &marked)?,
-            None => self.search_one(&args, &marked)?,
+            Some(file) => self.search_many(&file, kind, status, args, &marked)?,
+            None => self.search_one(kind, &args, &marked)?,
         };
-        if store.last_sync()?.is_none() {
-            let notice = "还没有同步过，无法标出你标记过的书。请先运行 dou sync";
-            out.notices.push(notice.into());
+        if store.last_sync(kind.section())?.is_none() {
+            out.notices.push(format!(
+                "还没有同步过{}，无法标出你已有的记录。请先运行 dou sync",
+                section_label(kind.section())
+            ));
         }
         Ok(out)
     }
 
-    fn search_one(&self, args: &SearchArgs, marked: &Records) -> Result<Output> {
+    fn search_one(&self, kind: WorkKind, args: &SearchArgs, marked: &Records) -> Result<Output> {
         let query = args.query.join(" ").trim().to_string();
         if query.is_empty() {
             return invalid("没有指定要查找的内容");
         }
         let douban = self.douban()?;
-        let (mut works, total) = find(&douban, &query, args.offset)?;
+        let (mut works, total) = find(&douban, kind, &query, args.offset)?;
         works.truncate(args.limit.into());
 
-        let mut table = new_table(&["ID", "书名", "版本", "豆瓣评分", "我的记录"]);
+        let mut table = new_table(&["ID", "类型", "标题", "版本", "豆瓣评分", "我的记录"]);
         for work in &works {
             let record = marked.get(&work.id);
             table.add_row([
                 work.id.clone(),
+                work.kind.label().into(),
                 work.title.clone(),
                 work.edition(),
                 work.douban_rating
                     .map(|r| r.to_string())
                     .unwrap_or_default(),
-                record.map(|r| describe_state(&r.state)).unwrap_or_default(),
+                (record.map(|r| describe_state(r.kind, &r.state))).unwrap_or_default(),
             ]);
         }
         let others = other_editions(&works, marked);
@@ -71,13 +76,19 @@ impl App {
         if !others.is_empty() {
             let others = list_records(&others);
             out.notices
-                .push(format!("你标记过同一本书的其他版本：{others}"));
+                .push(format!("你标记过同一作品的其他版本：{others}"));
         }
         Ok(out)
     }
 
-    fn search_many(&self, file: &Path, args: SearchArgs, marked: &Records) -> Result<Output> {
-        let status = args.status.as_deref().map(Status::parse).transpose()?;
+    fn search_many(
+        &self,
+        file: &Path,
+        kind: WorkKind,
+        status: Option<StatusWord>,
+        args: SearchArgs,
+        marked: &Records,
+    ) -> Result<Output> {
         let queries = read_queries(file)?;
         // 查找可能要几分钟，不能等查完才发现存不了。
         if let Some(path) = &args.output.output {
@@ -95,7 +106,7 @@ impl App {
         for (at, query) in (1..).zip(&queries) {
             let (mut works, mut title_matches) = (Vec::new(), false);
             if stopped.is_none() {
-                match self.find_patiently(&douban, query) {
+                match self.find_patiently(&douban, kind, query) {
                     Ok(found) => (works, title_matches) = found,
                     Err(e) => stopped = Some(e),
                 }
@@ -109,7 +120,7 @@ impl App {
                 _ => Match::Choose,
             };
             let others = other_editions(&works, marked);
-            // 两行查到同一本书时只填一次，否则清单会因重复而被拒绝。
+            // 两行查到同一个作品时只填一次，否则清单会因重复而被拒绝。
             let status = status.filter(|_| match (&result, &works[..]) {
                 (Match::Exact, [work]) => filled.insert(work.id.clone()),
                 _ => false,
@@ -138,10 +149,15 @@ impl App {
     }
 
     /// 搜索太频繁被拦下时，等一会儿再继续，而不是放弃整批。
-    fn find_patiently(&self, douban: &Douban, query: &str) -> Result<(Vec<Work>, bool)> {
+    fn find_patiently(
+        &self,
+        douban: &Douban,
+        kind: WorkKind,
+        query: &str,
+    ) -> Result<(Vec<Work>, bool)> {
         let wait = self.config.request_interval()? * COOL_DOWN;
         for _ in 0..MAX_WAITS {
-            match find(douban, query, 0) {
+            match find(douban, kind, query, 0) {
                 Err(Error::Blocked(_)) => {
                     eprintln!("搜索次数暂时用完，等 {} 秒再继续…", wait.as_secs());
                     std::thread::sleep(wait);
@@ -149,7 +165,7 @@ impl App {
                 other => return other.map(|(works, _)| same_title(query, works)),
             }
         }
-        find(douban, query, 0).map(|(works, _)| same_title(query, works))
+        find(douban, kind, query, 0).map(|(works, _)| same_title(query, works))
     }
 }
 
@@ -187,44 +203,84 @@ impl Match {
     }
 }
 
+/// 要找的类型。电影和剧集在豆瓣的同一处搜索，用其中一种代表即可。
+fn search_kind(kind: Option<&str>, status: Option<StatusWord>) -> Result<WorkKind> {
+    let implied = status.and_then(StatusWord::section);
+    let kind = match kind {
+        Some(text) => WorkKind::parse(text)?[0],
+        None => (WorkKind::ALL.into_iter())
+            .find(|k| Some(k.section()) == implied)
+            .unwrap_or_default(),
+    };
+    if let Some(status) = status.filter(|s| !s.fits(kind)) {
+        return invalid(format!(
+            "要找的是{}，状态应写成“{}”",
+            section_label(kind.section()),
+            status.status.label(kind)
+        ));
+    }
+    Ok(kind)
+}
+
 /// 链接直接定位到一个作品，其余按文字搜索。返回结果和总数。
-fn find(douban: &Douban, query: &str, start: usize) -> Result<(Vec<Work>, usize)> {
+fn find(douban: &Douban, kind: WorkKind, query: &str, start: usize) -> Result<(Vec<Work>, usize)> {
     let id = match Reference::parse_exact(query) {
         Some(Reference::Id(id)) => id,
-        Some(Reference::Isbn(isbn)) => return douban.search(&isbn, start),
-        None => return douban.search(query.replace(['《', '》'], " ").trim(), start),
+        Some(Reference::Isbn(isbn)) => return douban.search(WorkKind::Book, &isbn, start),
+        None => return douban.search(kind, query.replace(['《', '》'], " ").trim(), start),
     };
-    match douban.work(KIND, &id) {
+    // 链接指向什么就是什么，与要找的类型无关。
+    match douban.kind_of(&id).and_then(|kind| douban.work(kind, &id)) {
         Ok(mut work) => {
             work.intro.clear();
             Ok((vec![work], 1))
         }
-        Err(Error::Api { status: 404, .. }) => Ok((Vec::new(), 0)),
+        Err(Error::NotFound(_)) => Ok((Vec::new(), 0)),
         Err(e) => Err(e),
     }
 }
 
-/// 只留书名对得上的，并说明是否对上了；一个都对不上时保留全部，由用户判断。
-/// 书名后面可以跟作者或译者，例如“活着 余华”。
+/// 只留标题对得上的，并说明是否对上了；一个都对不上时保留全部，由用户判断。
+/// 标题后面可以跟作者或译者，例如“活着 余华”。
 fn same_title(query: &str, mut works: Vec<Work>) -> (Vec<Work>, bool) {
-    if Reference::parse_exact(query).is_some() {
+    let is_imdb = (query.strip_prefix("tt"))
+        .is_some_and(|n| n.len() >= 7 && n.bytes().all(|b| b.is_ascii_digit()));
+    if is_imdb || Reference::parse_exact(query).is_some() {
         return (works, true);
     }
     let words: Vec<&str> = query.split_whitespace().collect();
     for end in (1..=words.len()).rev() {
         let title = bare_title(&words[..end].concat());
-        if works.iter().any(|w| bare_title(&w.title) == title) {
-            works.retain(|w| bare_title(&w.title) == title);
+        if works.iter().any(|w| is_titled(w, &title)) {
+            works.retain(|w| is_titled(w, &title));
             return (works, true);
         }
     }
     (works, false)
 }
 
+fn is_titled(work: &Work, title: &str) -> bool {
+    if bare_title(&work.title) == title {
+        return true;
+    }
+    match work.kind {
+        WorkKind::Book => false,
+        WorkKind::Music => bare_title(&work.subtitle) == title,
+        // 中文名和原名写在一起：“盗梦空间 Inception”，两者都算。
+        _ => {
+            let words: Vec<&str> = work.title.split_whitespace().collect();
+            (1..words.len()).any(|at| {
+                let (front, back) = words.split_at(at);
+                bare_title(&front.concat()) == title || bare_title(&back.concat()) == title
+            })
+        }
+    }
+}
+
 fn works_json(works: &[Work], marked: &Records) -> Vec<Value> {
     let one = |work: &Work| {
         let mut value = json!(work);
-        value["url"] = json!(work_url(&work.id));
+        value["url"] = json!(work_url(work.kind, &work.id));
         value["record"] = json!(marked.get(&work.id));
         value
     };
@@ -245,7 +301,7 @@ fn plan_rows(
     query: &str,
     works: &[Work],
     result: &Match,
-    status: Option<Status>,
+    status: Option<StatusWord>,
     marked: &Records,
     others: &[Record],
 ) -> Vec<Cells> {
@@ -276,8 +332,8 @@ fn plan_rows(
             cells.insert("translators", work.translators.join(" / "));
             cells.insert("query", query.into());
             cells.insert("note", note.clone());
-            if let Some(status) = status {
-                cells.insert("new_status", status.label().into());
+            if let Some(status) = status.map(|s| s.status).filter(|s| s.exists_for(work.kind)) {
+                cells.insert("new_status", status.label(work.kind));
             }
             cells
         })
@@ -299,7 +355,7 @@ fn read_queries(file: &Path) -> Result<Vec<String>> {
         }
     }
     if queries.is_empty() {
-        return invalid("没有要查找的内容，请每行写一个书名或 ISBN");
+        return invalid("没有要查找的内容，请每行写一个标题、ISBN 或链接");
     }
     Ok(queries)
 }

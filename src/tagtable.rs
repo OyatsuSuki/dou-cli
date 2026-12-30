@@ -16,16 +16,16 @@ pub struct Candidate {
     pub tag: Tag,
     pub approved: bool,
     pub note: String,
-    /// 按规则大约适用几本。
-    pub books: usize,
+    /// 按规则大约适用几条记录。
+    pub count: usize,
     pub examples: Vec<String>,
 }
 
-/// 其他用户的一个常用标签在这批书里的使用情况。
+/// 其他用户的一个常用标签在这批作品里的使用情况。
 #[derive(Debug, Serialize)]
 pub struct CommonTag {
     pub tag: String,
-    pub books: usize,
+    pub count: usize,
     pub examples: Vec<String>,
 }
 
@@ -34,7 +34,7 @@ const COLUMNS: [(&str, f64); 8] = [
     ("批准", 7.0),
     ("标签", 18.0),
     ("类别", 9.0),
-    ("约几本", 8.0),
+    ("约几条", 8.0),
     ("举例", 48.0),
     ("合并的写法", 40.0),
     ("说明", 36.0),
@@ -48,8 +48,8 @@ pub fn common_tags(records: &[Record], details: &HashMap<String, Details>) -> Ve
             continue;
         };
         for tag in &details.common_tags {
-            let (books, examples) = found.entry(tag).or_default();
-            *books += 1;
+            let (count, examples) = found.entry(tag).or_default();
+            *count += 1;
             if examples.len() < EXAMPLES {
                 examples.push(record.title.clone());
             }
@@ -57,24 +57,24 @@ pub fn common_tags(records: &[Record], details: &HashMap<String, Details>) -> Ve
     }
     let mut tags: Vec<_> = found
         .into_iter()
-        .map(|(tag, (books, examples))| CommonTag {
+        .map(|(tag, (count, examples))| CommonTag {
             tag: tag.into(),
-            books,
+            count,
             examples,
         })
         .collect();
-    tags.sort_by(|a, b| b.books.cmp(&a.books).then_with(|| a.tag.cmp(&b.tag)));
+    tags.sort_by(|a, b| b.count.cmp(&a.count).then_with(|| a.tag.cmp(&b.tag)));
     tags
 }
 
-/// 候选：先是已批准的和用户在豆瓣上已有的标签，再是 `proposed` 里适用够多书的新标签。
+/// 候选：先是已批准的和用户在豆瓣上已有的标签，再是 `proposed` 里适用够多作品的新标签。
 /// 返回候选，以及因适用太少而没有列入的标签名。
 pub fn candidates(
     approved: &[Tag],
     proposed: Vec<(Tag, String)>,
     records: &[Record],
     details: &HashMap<String, Details>,
-    min_books: usize,
+    min_count: usize,
 ) -> Result<(Vec<Candidate>, Vec<String>)> {
     let empty = Details::default();
     let candidate = |tag: Tag, approved: bool, note: String| {
@@ -95,7 +95,7 @@ pub fn candidates(
             tag,
             approved,
             note,
-            books: titles.len(),
+            count: titles.len(),
             examples: titles.into_iter().take(EXAMPLES).collect(),
         }
     };
@@ -118,7 +118,7 @@ pub fn candidates(
             continue;
         }
         let row = candidate(tag, false, note);
-        if row.books < min_books {
+        if row.count < min_count {
             too_few.push(row.tag.name);
         } else {
             new.push(row);
@@ -128,7 +128,7 @@ pub fn candidates(
     new.sort_by(|a, b| {
         order(a.tag.group)
             .cmp(&order(b.tag.group))
-            .then(b.books.cmp(&a.books))
+            .then(b.count.cmp(&a.count))
     });
     rows.extend(new);
     Ok((rows, too_few))
@@ -191,7 +191,7 @@ fn build(rows: &[Candidate]) -> std::result::Result<Vec<u8>, XlsxError> {
         for (column, value) in cells {
             sheet.write_string_with_format(row, column, value, &text)?;
         }
-        sheet.write_number(row, 3, c.books as f64)?;
+        sheet.write_number(row, 3, c.count as f64)?;
     }
     let last = (rows.len() as u32).max(1);
     let boxes = choices(&[CHECKED, UNCHECKED], "请选 ☑ 或 ☐")?;
@@ -252,7 +252,7 @@ pub fn read_approved(file: &Path, approved: &[Tag]) -> Result<Vec<Tag>> {
     Ok(tags)
 }
 
-/// agent 为一本书选定的标签；`unsure` 不为空时请用户核对。
+/// agent 为一个作品选定的标签；`unsure` 不为空时请用户核对。
 pub struct Pick {
     pub tags: Vec<String>,
     pub unsure: String,

@@ -1,5 +1,5 @@
 use crate::error::Result;
-use crate::model::{EditState, Record, Status, WorkKind};
+use crate::model::{EditState, Record, StatusWord, WorkKind};
 use crate::tagging::{Details, Tag};
 use rusqlite::{Connection, OptionalExtension, Row, params};
 use serde::Serialize;
@@ -32,7 +32,15 @@ CREATE TABLE IF NOT EXISTS tags (
     name TEXT PRIMARY KEY, tag_group TEXT NOT NULL, aliases TEXT NOT NULL
 );
 CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
-PRAGMA user_version = 1;
+";
+
+/// 第 2 版起记录演员和类型。
+const ADD_ACTORS_AND_GENRES: &str = "
+BEGIN;
+ALTER TABLE records ADD COLUMN actors TEXT NOT NULL DEFAULT '[]';
+ALTER TABLE records ADD COLUMN genres TEXT NOT NULL DEFAULT '[]';
+PRAGMA user_version = 2;
+COMMIT;
 ";
 
 pub struct Store {
@@ -74,40 +82,47 @@ impl Store {
         }
         db.busy_timeout(std::time::Duration::from_secs(5))?;
         db.execute_batch(SCHEMA)?;
+        let version: i64 = db.query_row("PRAGMA user_version", [], |r| r.get(0))?;
+        if version < 2 {
+            db.execute_batch(ADD_ACTORS_AND_GENRES)?;
+        }
         Ok(Self { db })
     }
 
-    pub fn records(&self, kind: WorkKind) -> Result<Vec<Record>> {
+    /// 全部记录，最近标记的在前。
+    pub fn records(&self) -> Result<Vec<Record>> {
         let mut query = self.db.prepare(
             "SELECT r.*, d.read_date FROM records r LEFT JOIN read_dates d USING (kind, id)
-             WHERE kind = ?1 AND removed_at IS NULL ORDER BY marked_at DESC, id",
+             WHERE removed_at IS NULL ORDER BY marked_at DESC, id",
         )?;
-        let rows = query.query_map([kind.as_str()], |row| read_record(row, kind))?;
+        let rows = query.query_map([], read_record)?;
         Ok(rows.collect::<rusqlite::Result<_>>()?)
     }
 
-    pub fn record(&self, kind: WorkKind, id: &str) -> Result<Option<Record>> {
+    /// 豆瓣所有类型的作品共用一套 ID，所以不需要指明类型。
+    pub fn record(&self, id: &str) -> Result<Option<Record>> {
         Ok(self
             .db
             .query_row(
                 "SELECT r.*, d.read_date FROM records r LEFT JOIN read_dates d USING (kind, id)
-                 WHERE kind = ?1 AND id = ?2 AND removed_at IS NULL",
-                [kind.as_str(), id],
-                |row| read_record(row, kind),
+                 WHERE id = ?1 AND removed_at IS NULL",
+                [id],
+                read_record,
             )
             .optional()?)
     }
 
-    /// 写入一次同步的结果。只有 `complete` 时，才把没出现的记录标为已移除。
+    /// 写入一个栏目的同步结果。只有 `complete` 时，才把没出现的记录标为已移除。
     pub fn save_sync(
         &mut self,
-        kind: WorkKind,
+        section: &str,
         records: &[Record],
         complete: bool,
     ) -> Result<SyncCounts> {
         let old: std::collections::HashMap<String, Record> = self
-            .records(kind)?
+            .records()?
             .into_iter()
+            .filter(|r| r.kind.section() == section)
             .map(|r| (r.id.clone(), r))
             .collect();
         let mut counts = SyncCounts {
@@ -130,22 +145,23 @@ impl Store {
             let seen: std::collections::HashSet<&str> =
                 records.iter().map(|r| r.id.as_str()).collect();
             for id in old.keys().filter(|id| !seen.contains(id.as_str())) {
-                counts.removed += mark_removed(&tx, kind, id)?;
+                counts.removed += mark_removed(&tx, id)?;
             }
             tx.execute(
-                "INSERT OR REPLACE INTO meta VALUES ('last_sync', ?1)",
-                [now()],
+                "INSERT OR REPLACE INTO meta VALUES (?1, ?2)",
+                [sync_key(section), now()],
             )?;
         }
         tx.commit()?;
         Ok(counts)
     }
 
-    pub fn last_sync(&self) -> Result<Option<String>> {
-        self.meta("last_sync")
+    /// 一个栏目上次完整同步的时间。
+    pub fn last_sync(&self, section: &str) -> Result<Option<String>> {
+        self.meta(&sync_key(section))
     }
 
-    pub fn save_read_date(&self, kind: WorkKind, id: &str, date: &str) -> Result<()> {
+    pub fn save_done_date(&self, kind: WorkKind, id: &str, date: &str) -> Result<()> {
         self.db.execute(
             "INSERT OR REPLACE INTO read_dates VALUES (?1, ?2, ?3)",
             [kind.as_str(), id, date],
@@ -162,13 +178,9 @@ impl Store {
     }
 
     /// 已收集的归类线索，按作品 ID。
-    pub fn details(&self, kind: WorkKind) -> Result<HashMap<String, Details>> {
-        let mut query = self
-            .db
-            .prepare("SELECT id, data FROM details WHERE kind = ?1")?;
-        let rows = query.query_map([kind.as_str()], |row| {
-            Ok((row.get(0)?, json_column(row, "data")?))
-        })?;
+    pub fn details(&self) -> Result<HashMap<String, Details>> {
+        let mut query = self.db.prepare("SELECT id, data FROM details")?;
+        let rows = query.query_map([], |row| Ok((row.get(0)?, json_column(row, "data")?)))?;
         Ok(rows.collect::<rusqlite::Result<_>>()?)
     }
 
@@ -225,13 +237,7 @@ impl Store {
     }
 
     /// 写入得到确认：更新日志和本地记录。
-    pub fn finish_write(
-        &mut self,
-        seq: i64,
-        kind: WorkKind,
-        id: &str,
-        live: Option<&Record>,
-    ) -> Result<()> {
+    pub fn finish_write(&mut self, seq: i64, id: &str, live: Option<&Record>) -> Result<()> {
         let tx = self.db.transaction()?;
         tx.execute(
             "UPDATE writes SET outcome = 'applied', marked_at_after = ?2 WHERE seq = ?1",
@@ -240,7 +246,7 @@ impl Store {
         match live {
             Some(record) => put_record(&tx, record)?,
             None => {
-                mark_removed(&tx, kind, id)?;
+                mark_removed(&tx, id)?;
             }
         }
         tx.commit()?;
@@ -258,14 +264,14 @@ impl Store {
     /// 写入日志，新的在前。
     pub fn writes(&self, batch: Option<&str>, id: Option<&str>) -> Result<Vec<WriteLog>> {
         let mut query = self.db.prepare(
-            "SELECT batch, at, id, title, before, after, outcome, error, marked_at_before, marked_at_after
+            "SELECT batch, at, id, title, before, after, outcome, error, marked_at_before, marked_at_after, kind
              FROM writes WHERE (?1 IS NULL OR batch = ?1) AND (?2 IS NULL OR id = ?2) ORDER BY seq DESC",
         )?;
         let rows = query.query_map(params![batch, id], |row| {
             Ok(WriteLog {
                 batch: row.get(0)?,
                 at: row.get(1)?,
-                kind: WorkKind::Book,
+                kind: read_kind(row)?,
                 id: row.get(2)?,
                 title: row.get(3)?,
                 before: from_json(row, 4)?,
@@ -300,41 +306,68 @@ pub fn now() -> String {
     chrono::Local::now().format("%Y-%m-%d %H:%M:%S").to_string()
 }
 
+/// 图书是最早支持的类型，沿用原来的键名。
+fn sync_key(section: &str) -> String {
+    match section {
+        "book" => "last_sync".into(),
+        _ => format!("last_sync:{section}"),
+    }
+}
+
 fn put_record(db: &Connection, r: &Record) -> Result<()> {
+    // 豆瓣偶尔会更正类型，例如把电影改成剧集；旧的一行不能留下。
     db.execute(
-        "INSERT OR REPLACE INTO records VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, NULL)",
+        "DELETE FROM records WHERE id = ?1 AND kind <> ?2",
+        [&r.id, r.kind.as_str()],
+    )?;
+    db.execute(
+        "INSERT OR REPLACE INTO records
+         (kind, id, title, authors, press, pubdate, state, marked_at, actors, genres)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
         params![
             r.kind.as_str(),
             r.id,
             r.title,
-            serde_json::to_string(&r.authors)?,
-            serde_json::to_string(&r.press)?,
+            serde_json::to_string(&r.creators)?,
+            serde_json::to_string(&r.publishers)?,
             r.pubdate,
             serde_json::to_string(&r.state)?,
-            r.marked_at
+            r.marked_at,
+            serde_json::to_string(&r.actors)?,
+            serde_json::to_string(&r.genres)?
         ],
     )?;
     Ok(())
 }
 
-fn mark_removed(db: &Connection, kind: WorkKind, id: &str) -> Result<usize> {
+fn mark_removed(db: &Connection, id: &str) -> Result<usize> {
     Ok(db.execute(
-        "UPDATE records SET removed_at = ?3 WHERE kind = ?1 AND id = ?2",
-        [kind.as_str(), id, &now()],
+        "UPDATE records SET removed_at = ?2 WHERE id = ?1",
+        [id, &now()],
     )?)
 }
 
-fn read_record(row: &Row, kind: WorkKind) -> rusqlite::Result<Record> {
+fn read_kind(row: &Row) -> rusqlite::Result<WorkKind> {
+    let name: String = row.get("kind")?;
+    WorkKind::from_douban(&name).ok_or_else(|| {
+        let error = format!("未知的作品类型 {name}，可能是更新版本的 dou 写入的");
+        rusqlite::Error::FromSqlConversionFailure(0, rusqlite::types::Type::Text, error.into())
+    })
+}
+
+fn read_record(row: &Row) -> rusqlite::Result<Record> {
     Ok(Record {
-        kind,
+        kind: read_kind(row)?,
         id: row.get("id")?,
         title: row.get("title")?,
-        authors: json_column(row, "authors")?,
-        press: json_column(row, "press")?,
+        creators: json_column(row, "authors")?,
+        publishers: json_column(row, "press")?,
         pubdate: row.get("pubdate")?,
         state: json_column::<EditState>(row, "state")?,
         marked_at: row.get("marked_at")?,
-        read_date: row.get("read_date")?,
+        actors: json_column(row, "actors")?,
+        genres: json_column(row, "genres")?,
+        done_date: row.get("read_date")?,
     })
 }
 
@@ -365,14 +398,16 @@ fn from_json(row: &Row, index: usize) -> rusqlite::Result<Option<EditState>> {
 /// `dou list` 等命令的筛选条件，只查本地库。
 #[derive(Debug, Default)]
 pub struct Filter {
-    pub status: Option<Status>,
+    /// 为空时不限类型。
+    pub kinds: Vec<WorkKind>,
+    pub status: Option<StatusWord>,
     pub tag: Option<String>,
     pub untagged: bool,
     pub query: Option<String>,
     pub marked_before: Option<String>,
     pub marked_after: Option<String>,
-    pub author: Option<String>,
-    pub press: Option<String>,
+    pub creator: Option<String>,
+    pub publisher: Option<String>,
     /// `Some(None)` 表示还没有评分。
     pub rating: Option<Option<u8>>,
     pub min_rating: Option<u8>,
@@ -387,7 +422,8 @@ impl Filter {
             texts.iter().any(|t| t.to_lowercase().contains(&part))
         };
         let day = r.marked_at.as_deref().and_then(|t| t.get(..10));
-        self.status.is_none_or(|s| s == r.state.status)
+        (self.kinds.is_empty() || self.kinds.contains(&r.kind))
+            && (self.status).is_none_or(|s| s.status == r.state.status && s.fits(r.kind))
             && self.tag.as_ref().is_none_or(|t| r.state.tags.contains(t))
             && (!self.untagged || r.state.tags.is_empty())
             && self
@@ -398,16 +434,18 @@ impl Filter {
                 .marked_after
                 .as_deref()
                 .is_none_or(|d| day.is_some_and(|x| x >= d))
-            && (self.author.as_ref()).is_none_or(|a| any_contains(&r.authors, a))
-            && (self.press.as_ref()).is_none_or(|p| any_contains(&r.press, p))
+            && (self.creator.as_ref()).is_none_or(|c| any_contains(&r.creators, c))
+            && (self.publisher.as_ref()).is_none_or(|p| any_contains(&r.publishers, p))
             && self.rating.is_none_or(|x| r.state.rating == x)
             && (self.min_rating).is_none_or(|x| r.state.rating.is_some_and(|y| y >= x))
             && (self.commented).is_none_or(|c| c != r.state.comment.is_empty())
             && self.query.as_ref().is_none_or(|q| {
                 let q = q.to_lowercase();
                 std::iter::once(&r.title)
-                    .chain(&r.authors)
-                    .chain(&r.press)
+                    .chain(&r.creators)
+                    .chain(&r.publishers)
+                    .chain(&r.actors)
+                    .chain(&r.genres)
                     .chain(std::iter::once(&r.state.comment))
                     .any(|text| text.to_lowercase().contains(&q))
             })
