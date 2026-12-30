@@ -10,6 +10,8 @@ use serde_json::{Value, json};
 pub struct Output {
     pub data: Value,
     pub table: Option<Table>,
+    /// 给人看时直接显示的文字，用于文章这样不适合做成表格的内容。
+    pub text: Option<String>,
     pub notices: Vec<String>,
     /// 数据照常输出，但以此错误的退出码结束。
     pub exit: u8,
@@ -20,6 +22,7 @@ impl From<Value> for Output {
         Output {
             data,
             table: None,
+            text: None,
             notices: Vec::new(),
             exit: 0,
         }
@@ -82,6 +85,7 @@ pub fn report_output(report: Report, mut notices: Vec<String>) -> Output {
     Output {
         data,
         table: Some(table),
+        text: None,
         notices,
         exit,
     }

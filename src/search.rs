@@ -1,4 +1,5 @@
 //! 在豆瓣上查找作品，标出已有的记录；批量查找时把结果存成修改清单。
+//! 查找文章的部分在 `posts` 里。
 
 use crate::cli::SearchArgs;
 use crate::output::{Output, describe_state, list_records, new_table, work_url};
@@ -7,6 +8,7 @@ use dou_cli::douban::Douban;
 use dou_cli::error::{Error, Result, invalid};
 use dou_cli::model::{Record, Reference, StatusWord, Work, WorkKind, bare_title, section_label};
 use dou_cli::plan::{self, Cells, UNSURE};
+use dou_cli::post::PostKind;
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::Read;
@@ -15,22 +17,40 @@ use std::path::Path;
 /// 搜索太频繁被拦下后，等这么多个请求间隔（默认一分钟）再继续。
 const COOL_DOWN: u32 = 60;
 const MAX_WAITS: usize = 3;
+/// 豆瓣一页给出的作品数。
+const MAX_WORKS: usize = 15;
 
 type Records = BTreeMap<String, Record>;
 
 impl App {
     pub fn search(&self, args: SearchArgs) -> Result<Output> {
+        match wanted(&args)? {
+            Wanted::Work(kind) => self.search_works(kind, args),
+            Wanted::Posts(kinds) => self.search_posts(kinds, args),
+        }
+    }
+
+    fn search_works(&self, kind: WorkKind, args: SearchArgs) -> Result<Output> {
+        let is_for_posts = args.full.is_some() || args.sort.is_some();
+        if is_for_posts {
+            return invalid("--full 和 --sort 只用于查找文章，请加上 --kind 社区 等");
+        }
+        if args.from.is_none() && (args.output.output.is_some() || args.output.force) {
+            return invalid("查找单个作品时不保存文件；批量查找请用 --from");
+        }
+        let limit = args.limit.unwrap_or(10);
+        if !(1..=MAX_WORKS).contains(&limit) {
+            return invalid(format!("查找作品时 --limit 应为 1 到 {MAX_WORKS}"));
+        }
         let store = self.store()?;
         let marked: Records = store
             .records()?
             .into_iter()
             .map(|r| (r.id.clone(), r))
             .collect();
-        let status = args.status.as_deref().map(StatusWord::parse).transpose()?;
-        let kind = search_kind(args.kind.as_deref(), status)?;
         let mut out = match args.from.clone() {
-            Some(file) => self.search_many(&file, kind, status, args, &marked)?,
-            None => self.search_one(kind, &args, &marked)?,
+            Some(file) => self.search_many(&file, kind, limit, args, &marked)?,
+            None => self.search_one(kind, limit, &args, &marked)?,
         };
         if store.last_sync(kind.section())?.is_none() {
             out.notices.push(format!(
@@ -41,14 +61,20 @@ impl App {
         Ok(out)
     }
 
-    fn search_one(&self, kind: WorkKind, args: &SearchArgs, marked: &Records) -> Result<Output> {
+    fn search_one(
+        &self,
+        kind: WorkKind,
+        limit: usize,
+        args: &SearchArgs,
+        marked: &Records,
+    ) -> Result<Output> {
         let query = args.query.join(" ").trim().to_string();
         if query.is_empty() {
             return invalid("没有指定要查找的内容");
         }
         let douban = self.douban()?;
         let (mut works, total) = find(&douban, kind, &query, args.offset)?;
-        works.truncate(args.limit.into());
+        works.truncate(limit);
 
         let mut table = new_table(&["ID", "类型", "标题", "版本", "豆瓣评分", "我的记录"]);
         for work in &works {
@@ -85,17 +111,17 @@ impl App {
         &self,
         file: &Path,
         kind: WorkKind,
-        status: Option<StatusWord>,
+        limit: usize,
         args: SearchArgs,
         marked: &Records,
     ) -> Result<Output> {
+        let status = args.status.as_deref().map(StatusWord::parse).transpose()?;
         let queries = read_queries(file)?;
         // 查找可能要几分钟，不能等查完才发现存不了。
         if let Some(path) = &args.output.output {
             check_overwrite(path, args.output.force)?;
         }
         let douban = self.douban()?;
-        let limit = usize::from(args.limit);
 
         let mut rows: Vec<Cells> = Vec::new();
         let mut results: Vec<Value> = Vec::new();
@@ -203,15 +229,61 @@ impl Match {
     }
 }
 
-/// 要找的类型。电影和剧集在豆瓣的同一处搜索，用其中一种代表即可。
-fn search_kind(kind: Option<&str>, status: Option<StatusWord>) -> Result<WorkKind> {
+enum Wanted {
+    /// 电影和剧集在豆瓣的同一处搜索，用其中一种代表即可。
+    Work(WorkKind),
+    Posts(Vec<PostKind>),
+}
+
+/// 根据 `--kind` 判断要找什么；没有写时由其他参数推断。
+fn wanted(args: &SearchArgs) -> Result<Wanted> {
+    let status = args.status.as_deref().map(StatusWord::parse).transpose()?;
+    let (mut works, mut posts) = (Vec::new(), Vec::new());
+    for text in &args.kind {
+        match PostKind::parse(text) {
+            Some(kinds) => posts.extend(kinds),
+            None => works.push(WorkKind::parse(text).map_err(|e| {
+                Error::Invalid(format!(
+                    "{e}；文章用 topic、note、review、status、community，或 帖子、日记、评论、广播、社区"
+                ))
+            })?[0]),
+        }
+    }
+    if posts.is_empty() && works.is_empty() {
+        if !args.group.is_empty() {
+            posts = vec![PostKind::Topic];
+        } else if args.by.is_some() {
+            posts = vec![PostKind::Note, PostKind::Review, PostKind::Status];
+        } else if args.about.is_some() {
+            posts = vec![PostKind::Review];
+        }
+    }
+    if !posts.is_empty() {
+        if !works.is_empty() {
+            return invalid("作品和文章要分开查找，--kind 不能混写");
+        }
+        if args.from.is_some() {
+            return invalid("批量查找只用于作品");
+        }
+        posts.sort();
+        posts.dedup();
+        return Ok(Wanted::Posts(posts));
+    }
+
+    if !args.group.is_empty() || args.by.is_some() || args.about.is_some() {
+        return invalid(
+            "--group、--by 和 --about 只用于查找文章，--kind 应为 帖子、日记、评论 或 广播",
+        );
+    }
     let implied = status.and_then(StatusWord::section);
-    let kind = match kind {
-        Some(text) => WorkKind::parse(text)?[0],
-        None => (WorkKind::ALL.into_iter())
-            .find(|k| Some(k.section()) == implied)
-            .unwrap_or_default(),
-    };
+    let kind = works.first().copied().unwrap_or_else(|| {
+        let mut all = WorkKind::ALL.into_iter();
+        all.find(|k| Some(k.section()) == implied)
+            .unwrap_or_default()
+    });
+    if works.iter().any(|k| k.section() != kind.section()) {
+        return invalid("一次只能查找一类作品");
+    }
     if let Some(status) = status.filter(|s| !s.fits(kind)) {
         return invalid(format!(
             "要找的是{}，状态应写成“{}”",
@@ -219,7 +291,7 @@ fn search_kind(kind: Option<&str>, status: Option<StatusWord>) -> Result<WorkKin
             status.status.label(kind)
         ));
     }
-    Ok(kind)
+    Ok(Wanted::Work(kind))
 }
 
 /// 链接直接定位到一个作品，其余按文字搜索。返回结果和总数。

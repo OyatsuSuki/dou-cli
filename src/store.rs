@@ -1,5 +1,6 @@
 use crate::error::Result;
 use crate::model::{EditState, Record, StatusWord, WorkKind};
+use crate::post::{Article, PostKind};
 use crate::tagging::{Details, Tag};
 use rusqlite::{Connection, OptionalExtension, Row, params};
 use serde::Serialize;
@@ -30,6 +31,10 @@ CREATE TABLE IF NOT EXISTS details (
 );
 CREATE TABLE IF NOT EXISTS tags (
     name TEXT PRIMARY KEY, tag_group TEXT NOT NULL, aliases TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS articles (
+    kind TEXT NOT NULL, id TEXT NOT NULL, data TEXT NOT NULL,
+    PRIMARY KEY (kind, id)
 );
 CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
 ";
@@ -167,6 +172,29 @@ impl Store {
             [kind.as_str(), id, date],
         )?;
         Ok(())
+    }
+
+    /// 存下读过的文章，核对搜索结果时不必再读一遍。
+    pub fn save_article(&self, article: &Article) -> Result<()> {
+        let post = &article.post;
+        self.db.execute(
+            "INSERT OR REPLACE INTO articles VALUES (?1, ?2, ?3)",
+            [
+                post.kind.as_str(),
+                &post.id,
+                &serde_json::to_string(article)?,
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn article(&self, kind: PostKind, id: &str) -> Result<Option<Article>> {
+        let mut query = self
+            .db
+            .prepare("SELECT data FROM articles WHERE kind = ?1 AND id = ?2")?;
+        let data = query.query_row([kind.as_str(), id], |r| r.get::<_, String>(0));
+        let data = data.optional()?;
+        Ok(data.map(|d| serde_json::from_str(&d)).transpose()?)
     }
 
     pub fn save_details(&self, kind: WorkKind, id: &str, details: &Details) -> Result<()> {

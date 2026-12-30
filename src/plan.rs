@@ -1,9 +1,11 @@
 use crate::apply::{Change, Target};
-use crate::error::{Error, Result, invalid};
+use crate::error::{Result, invalid};
 use crate::model::{
     NO_RECORD, Patch, Record, Status, StatusWord, Work, WorkKind, parse_done_date, parse_tags,
 };
-use crate::table::{CHECKED, Fill, Table, UNCHECKED, choices, parse_checkbox, xlsx_error};
+use crate::table::{
+    CHECKED, Fill, Table, UNCHECKED, choices, csv_bytes, parse_checkbox, xlsx_error,
+};
 use rust_xlsxwriter::{ConditionalFormatFormula, Format, FormatAlign, Workbook, XlsxError};
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::path::Path;
@@ -171,15 +173,10 @@ fn value<'a>(row: &'a Cells, column: &str) -> &'a str {
 
 pub fn write_csv(rows: &[Cells]) -> Result<Vec<u8>> {
     let columns = columns(rows);
-    let mut csv = csv::Writer::from_writer(Vec::new());
-    csv.write_record(columns.iter().map(|c| c.0))?;
-    for row in rows {
-        csv.write_record(columns.iter().map(|c| value(row, c.0)))?;
-    }
-    // 开头的 BOM 让 Excel 按 UTF-8 打开。
-    let mut bytes = "\u{feff}".as_bytes().to_vec();
-    bytes.extend(csv.into_inner().map_err(|e| Error::Io(e.into_error()))?);
-    Ok(bytes)
+    let rows = rows
+        .iter()
+        .map(|row| columns.iter().map(|c| value(row, c.0)));
+    csv_bytes(columns.iter().map(|c| c.0), rows)
 }
 
 /// Excel 清单：状态和评分用下拉框，选好状态后整行变色。

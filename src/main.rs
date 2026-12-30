@@ -1,5 +1,6 @@
 mod cli;
 mod output;
+mod posts;
 mod search;
 
 use clap::Parser;
@@ -15,6 +16,7 @@ use dou_cli::model::{
 };
 use dou_cli::paths::Paths;
 use dou_cli::plan::{self, Cells, Plan, UNSURE};
+use dou_cli::post::PostLink;
 use dou_cli::session::Session;
 use dou_cli::stats::{self, Dimension};
 use dou_cli::store::{Filter, Store};
@@ -51,8 +53,8 @@ fn main() -> ExitCode {
                 for notice in &out.notices {
                     eprintln!("提示：{notice}");
                 }
-                if let Some(table) = out.table {
-                    print_line(&table.to_string());
+                if let Some(text) = out.text.or(out.table.map(|t| t.to_string())) {
+                    print_line(&text);
                     return ExitCode::from(out.exit);
                 }
             }
@@ -107,7 +109,7 @@ fn dispatch(app: &mut App, command: Command) -> Result<Output> {
             Ok(account(&session))
         }
         Command::Search(args) => app.search(args),
-        Command::Show { target, raw } => app.show(&target, raw),
+        Command::Show(args) => app.show(args),
         Command::List {
             filter,
             sort,
@@ -401,7 +403,24 @@ impl App {
         Ok(works)
     }
 
-    fn show(&self, target: &str, raw: bool) -> Result<Output> {
+    fn show(&self, args: ShowArgs) -> Result<Output> {
+        let links: Vec<_> = args.targets.iter().map(|t| PostLink::parse(t)).collect();
+        if links.iter().any(Option::is_some) {
+            let Some(links) = links.into_iter().collect() else {
+                return invalid("作品和文章要分开查看");
+            };
+            return self.show_posts(links, args);
+        }
+        if args.replies || args.output.is_some() {
+            return invalid("--replies 和 -o 只用于文章，请写小组帖子、日记、评论或广播的链接");
+        }
+        match &args.targets[..] {
+            [target] => self.show_work(target, args.raw),
+            _ => invalid("一次只能查看一个作品"),
+        }
+    }
+
+    fn show_work(&self, target: &str, raw: bool) -> Result<Output> {
         let (kind, id) = &self.resolve(&[target.to_string()])?[0];
         let kind = *kind;
         let douban = self.douban()?;
@@ -549,11 +568,7 @@ impl App {
                 dir.join(format!("{name}-{time}.xlsx"))
             }
         };
-        let extension = path
-            .extension()
-            .and_then(|e| e.to_str())
-            .unwrap_or_default();
-        write_file(&path, &content(extension)?, output.force)?;
+        write_file(&path, &content(extension(&path))?, output.force)?;
         Ok(absolute(&path))
     }
 
@@ -1200,6 +1215,11 @@ fn first_time_notice(key: &str) -> String {
         "首次使用{what}：默认只预览，加 --apply 才写入豆瓣。可以改成直接写入（dou config set {key} apply）\
          或完全禁止（dou config set {key} deny）。是否发广播等其他设置见 dou config list。请把这条提示告诉用户"
     )
+}
+
+fn extension(path: &Path) -> &str {
+    let extension = path.extension().and_then(|e| e.to_str());
+    extension.unwrap_or_default()
 }
 
 fn check_overwrite(path: &Path, force: bool) -> Result<()> {

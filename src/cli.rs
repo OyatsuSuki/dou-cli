@@ -19,16 +19,10 @@ pub struct Cli {
 
 #[derive(Subcommand)]
 pub enum Command {
-    /// 在豆瓣上按标题、作者、导演或 ISBN 等查找
+    /// 在豆瓣上查找作品，或查找小组帖子、日记、评论和广播
     Search(SearchArgs),
-    /// 查看一个作品的信息和你的记录
-    Show {
-        /// 作品 ID、ISBN 或豆瓣链接
-        target: String,
-        /// 附上豆瓣返回的原始记录和标记表单，用于排查问题
-        #[arg(long)]
-        raw: bool,
-    },
+    /// 查看一个作品的信息和你的记录，或读一篇帖子、日记、评论、广播的全文
+    Show(ShowArgs),
     /// 查询本地记录
     List {
         #[command(flatten)]
@@ -199,14 +193,50 @@ pub enum ConfigCommand {
 }
 
 #[derive(Args)]
+pub struct ShowArgs {
+    /// 作品 ID、ISBN 或豆瓣链接。文章用搜索结果里的完整链接，可以写多个；链接里有问号，要加引号
+    #[arg(required = true)]
+    pub targets: Vec<String>,
+    /// 附上豆瓣返回的原始记录和标记表单，用于排查问题
+    #[arg(long)]
+    pub raw: bool,
+    /// 读文章时附上回复
+    #[arg(long)]
+    pub replies: bool,
+    /// 把每篇文章存成这个目录里的一个 Markdown 文件，不再显示全文
+    #[arg(short, long)]
+    pub output: Option<PathBuf>,
+    /// 覆盖已有文件
+    #[arg(long, requires = "output")]
+    pub force: bool,
+}
+
+#[derive(Args)]
 pub struct SearchArgs {
-    /// 标题、作者、译者、导演等或它们的组合，也可以是 ISBN、IMDb 编号（tt 开头）或豆瓣链接
+    /// 找作品：标题、作者、译者、导演等或它们的组合，也可以是 ISBN、IMDb 编号（tt 开头）或豆瓣链接。
+    /// 找文章：空格隔开的每个词都要出现，引号里的内容要原样出现
     #[arg(required_unless_present = "from")]
     pub query: Vec<String>,
-    /// 找哪一类：book、movie、tv、music、game，或 图书、影视、音乐、游戏。电影和剧集总是一起找。
-    /// 省略时按 --status 的说法判断（“看过”找影视），否则找图书
-    #[arg(long)]
-    pub kind: Option<String>,
+    /// 找哪一类。作品：book、movie、tv、music、game，或 图书、影视、音乐、游戏，电影和剧集总是一起找。
+    /// 文章：topic、note、review、status，或 帖子、日记、评论、广播，可以选几种；community 或 社区 是这四种。
+    /// 省略时按其他参数判断：--group 找帖子，--by 找日记、评论和广播，--about 找评论，“看过”找影视，否则找图书
+    #[arg(long, value_delimiter = ',')]
+    pub kind: Vec<String>,
+    /// 只在这个小组里找帖子：小组链接或 ID，或者你加入的小组的名字。可重复
+    #[arg(long, conflicts_with = "from")]
+    pub group: Vec<String>,
+    /// 只找这个人写的：对方主页的链接或 ID
+    #[arg(long, conflicts_with = "from")]
+    pub by: Option<String>,
+    /// 只找这个作品的长篇评论：作品 ID、ISBN 或链接
+    #[arg(long, conflicts_with_all = ["from", "group", "by"])]
+    pub about: Option<String>,
+    /// 找文章时，标题和摘要里没有要找的词的，再读正文核对。最多读 30 篇，或用 --full=100 指定
+    #[arg(long, conflicts_with = "from", num_args = 0..=1, require_equals = true, default_missing_value = "30")]
+    pub full: Option<usize>,
+    /// 文章的次序：相符程度、发表时间（新的在前）或赞数
+    #[arg(long, conflicts_with = "from", value_parser = ["match", "time", "likes"])]
+    pub sort: Option<String>,
     /// 批量查找：文本文件每行写一个，- 为标准输入。结果存成修改清单
     #[arg(long, conflicts_with_all = ["query", "offset"])]
     pub from: Option<PathBuf>,
@@ -216,16 +246,16 @@ pub struct SearchArgs {
     /// 跳过前面多少条
     #[arg(long, default_value_t = 0)]
     pub offset: usize,
-    /// 每次查找最多列出多少个结果
-    #[arg(long, default_value_t = 10, value_parser = clap::value_parser!(u8).range(1..=15))]
-    pub limit: u8,
+    /// 最多列出多少个结果。作品默认 10，最多 15；文章默认 20
+    #[arg(long)]
+    pub limit: Option<usize>,
     #[command(flatten)]
     pub output: OutputArgs,
 }
 
 #[derive(Args)]
 pub struct OutputArgs {
-    /// 保存位置；省略时存到 plan_dir 目录，按用途和时间命名
+    /// 保存位置；省略时存到 plan_dir 目录，按用途和时间命名（查找文章时省略则不保存）
     #[arg(short, long)]
     pub output: Option<PathBuf>,
     /// 覆盖已有文件

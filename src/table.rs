@@ -2,7 +2,7 @@
 
 use crate::error::{Error, Result, invalid};
 use calamine::{Color, Data, DataType, Reader};
-use rust_xlsxwriter::{DataValidation, XlsxError};
+use rust_xlsxwriter::{DataValidation, Format, FormatAlign, Workbook, XlsxError};
 use std::path::Path;
 
 /// 勾选框用字符表示：Excel 自带的勾选框在 OnlyOffice 等软件里只会显示 TRUE 和 FALSE。
@@ -148,6 +148,66 @@ pub fn parse_checkbox(text: &str) -> Result<bool> {
         UNCHECKED | "0" | "false" | "否" => Ok(false),
         _ => invalid(format!("“{text}”应为 {CHECKED} 或 {UNCHECKED}")),
     }
+}
+
+/// 只供查看的表格，格式由扩展名决定。`columns` 是列名和 Excel 里的列宽。
+pub fn write_report(
+    extension: &str,
+    columns: &[(&str, f64)],
+    rows: &[Vec<String>],
+) -> Result<Vec<u8>> {
+    match extension {
+        "xlsx" => report_xlsx(columns, rows).map_err(xlsx_error),
+        "csv" => csv_bytes(columns.iter().map(|c| c.0), rows),
+        _ => invalid("表格要以 .xlsx 或 .csv 结尾"),
+    }
+}
+
+fn report_xlsx(
+    columns: &[(&str, f64)],
+    rows: &[Vec<String>],
+) -> std::result::Result<Vec<u8>, XlsxError> {
+    let mut book = Workbook::new();
+    let sheet = book.add_worksheet();
+    let head = Format::new().set_bold().set_background_color("E8E4DA");
+    let text = Format::new()
+        .set_num_format("@")
+        .set_align(FormatAlign::Top)
+        .set_text_wrap();
+    for (column, (name, width)) in (0..).zip(columns) {
+        sheet.set_column_width(column, *width)?;
+        sheet.write_string_with_format(0, column, *name, &head)?;
+        for (row, cells) in (1..).zip(rows) {
+            let cell = &cells[usize::from(column)];
+            match cell.parse::<u32>() {
+                // 数字按数字存，才能正确排序。
+                Ok(number) if number.to_string() == *cell => {
+                    sheet.write_number(row, column, number)?
+                }
+                _ => sheet.write_string_with_format(row, column, cell, &text)?,
+            };
+        }
+    }
+    sheet.set_freeze_panes(1, 0)?;
+    if let Some(last) = columns.len().checked_sub(1) {
+        sheet.autofilter(0, 0, rows.len() as u32, last as u16)?;
+    }
+    book.save_to_buffer()
+}
+
+pub fn csv_bytes<'a>(
+    header: impl Iterator<Item = &'a str>,
+    rows: impl IntoIterator<Item = impl IntoIterator<Item = impl AsRef<[u8]>>>,
+) -> Result<Vec<u8>> {
+    let mut csv = csv::Writer::from_writer(Vec::new());
+    csv.write_record(header)?;
+    for row in rows {
+        csv.write_record(row)?;
+    }
+    // 开头的 BOM 让 Excel 按 UTF-8 打开。
+    let mut bytes = "\u{feff}".as_bytes().to_vec();
+    bytes.extend(csv.into_inner().map_err(|e| Error::Io(e.into_error()))?);
+    Ok(bytes)
 }
 
 /// 下拉框。

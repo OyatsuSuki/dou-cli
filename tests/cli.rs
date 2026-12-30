@@ -28,6 +28,12 @@ struct Site {
     searches_left: Option<usize>,
     /// 等待之后恢复的次数。
     searches_after_waiting: Option<usize>,
+    /// 文章：种类（topic、note、review、status）、路径里的 ID 和内容。
+    articles: Vec<(&'static str, &'static str, Value)>,
+    /// 综合搜索还能用多少次。
+    mixed_left: Option<usize>,
+    /// 读过哪些文章的全文。
+    articles_read: Vec<String>,
     /// GitHub 上的最新版本：版本号、程序内容、校验文件。
     release: Option<(&'static str, String, String)>,
 }
@@ -354,6 +360,9 @@ fn respond(
         });
         return (200, record.clone(), None);
     }
+    if let Some(reply) = respond_community(site, path, query) {
+        return reply;
+    }
     if let Some(name) = path.strip_prefix("/people/42/") {
         let status = match name {
             "wish" => "mark",
@@ -508,6 +517,146 @@ fn respond(
         json!({"msg": "not_found", "code": 404, "localized_message": "要访问的内容不存在"}),
         None,
     )
+}
+
+/// 小组、日记、评论和广播。各入口给出的字段和格式与真实豆瓣一致。
+fn respond_community(
+    site: &mut Site,
+    path: &str,
+    query: &BTreeMap<String, String>,
+) -> Option<Reply> {
+    let words = query.get("q").cloned().unwrap_or_default();
+    let is_first = query.get("start").is_none_or(|s| s == "0");
+    let json = |value: Value| Some((200, value, None));
+    let html = |text: String| Some((200, Value::String(text), None));
+    let str = |v: &Value| v.as_str().unwrap_or_default().to_string();
+    // 豆瓣的搜索只要沾边就给出来：这里有一个字相同就算。
+    let of = |kind: &str, by: Option<&str>| -> Vec<Value> {
+        (site.articles.iter())
+            .filter(|(k, _, a)| *k == kind && by.is_none_or(|by| a["user"]["id"] == by))
+            .filter(|(_, _, a)| {
+                let text = a.to_string();
+                is_first && (words.is_empty() || words.chars().any(|c| text.contains(c)))
+            })
+            .map(|(_, _, a)| {
+                let mut a = a.clone();
+                a.as_object_mut().unwrap().remove("content");
+                a
+            })
+            .collect()
+    };
+    let rest = path.strip_prefix("/rexxar/api/v2/").unwrap_or_default();
+    match rest.split('/').collect::<Vec<_>>()[..] {
+        ["search"] => {
+            if let Some(left) = &mut site.mixed_left {
+                if *left == 0 {
+                    return Some((403, json!({"msg": "need_login", "code": 1001}), None));
+                }
+                *left -= 1;
+            }
+            let all = ["topic", "note", "review", "status"].map(|k| of(k, None)).concat();
+            let items: Vec<_> = (all.into_iter())
+                .map(|mut a| {
+                    let group = a["group"].clone();
+                    a["owner"] = if group.is_object() { group } else { a["user"].take() };
+                    a["card_subtitle"] = json!("觅 7赞 · 2回复");
+                    json!({"target_type": "any", "target": a})
+                })
+                .collect();
+            let podcast = json!({"target_type": "podcast_episode", "target": {
+                "title": "播客", "uri": "douban://douban.com/podcast/1/episode/2"}});
+            let items: Vec<_> = std::iter::once(podcast).chain(items).collect();
+            json(json!({"contents": {"items": items, "total": 11, "start": 0}}))
+        }
+        ["group", group, "search", "topic"] => {
+            let mut topics = of("topic", None);
+            topics.retain(|t| t["group"]["id"] == group);
+            for topic in &mut topics {
+                // 组内搜索没有摘要。
+                topic["author"] = topic["user"].take();
+                topic.as_object_mut().unwrap().remove("abstract");
+            }
+            json(json!({"topics": topics, "total": topics.len()}))
+        }
+        ["user", "77" | "someone"] => json(json!({"id": "77", "name": "某人"})),
+        ["user", user, "notes"] if query["ck"] == "CK" => {
+            let notes = of("note", Some(user));
+            json(json!({"notes": notes, "total": notes.len()}))
+        }
+        ["user", user, "reviews"] => {
+            let reviews = of("review", Some(user));
+            json(json!({"reviews": reviews, "total": reviews.len()}))
+        }
+        [.., id, "comments"] if site.articles.iter().any(|a| a.1 == id) => json(json!({
+            "total": 2,
+            "comments": [{
+                "text": "说得好", "author": {"id": "5", "name": "读者"}, "create_time": "2026-02-01 00:00:00",
+                "vote_count": 3, "ref_comment": null, "total_replies": 1,
+                "replies": [{"text": "谢谢", "author": {"id": "77", "name": "某人"}, "ref_comment": null}],
+            }],
+        })),
+        [.., kind, id] if site.articles.iter().any(|a| a.0 == kind && a.1 == id) => {
+            let article = site.articles.iter().find(|a| a.1 == id)?.2.clone();
+            // 较新的帖子只有带着来源标记才能打开。
+            let source = str(&article["url"]).split_once("_spm_id=").map(|s| s.1.to_string());
+            if source.as_ref() != query.get("_spm_id") {
+                let error = json!({"msg": "content_view_permission", "code": 4030});
+                return Some((403, error, None));
+            }
+            site.articles_read.push(id.to_string());
+            json(article)
+        }
+        _ => match path {
+            "/group/people/42/joins" => html(
+                "<div class=\"title\"> <a title=\"读书&amp;写作\" href=\"https://www.douban.com/group/99/\">读书…</a></div>".into(),
+            ),
+            "/group/search" => html(
+                of("topic", None)
+                    .iter()
+                    .map(|t| {
+                        format!(
+                            "<tr class=\"pl\"><td><a class=\"\" href=\"{}\" title=\"{}\">…</a></td>\
+                             <td class=\"td-time\" title=\"{}\"></td><td class=\"td-reply\"><span>2回复</span></td>\
+                             <td><a href=\"x\">{}</a></td></tr>",
+                            str(&t["url"]), str(&t["title"]), str(&t["create_time"]), str(&t["group"]["name"]),
+                        )
+                    })
+                    .collect(),
+            ),
+            "/search" => html(
+                of("note", None)
+                    .iter()
+                    .map(|n| {
+                        format!(
+                            "<div class=\"result\"><h3><a onclick=\"sid: {},\">{}</a></h3>\
+                             <div class=\"info\"> 9 人喜欢 <span>/</span> {} </div><p>{}</p></div>",
+                            str(&n["id"]), str(&n["title"]), str(&n["user"]["name"]), str(&n["abstract"]),
+                        )
+                    })
+                    .collect(),
+            ),
+            "/subject/4/reviews" => html(
+                std::iter::once("<h1> 活着的书评 (1) </h1>".to_string())
+                    .chain(of("review", None).iter().map(|r| {
+                        format!(
+                            "<div data-cid=\"1\"><h2><a href=\"https://book.douban.com/review/{}/\">{}</a></h2>\
+                             <div class=\"short-content\">{}&nbsp;(<a>展开</a>)</div></div>",
+                            str(&r["id"]), str(&r["title"]), str(&r["abstract"]),
+                        )
+                    }))
+                    .collect(),
+            ),
+            "/j/search" => json(json!({"items": [], "total": 1, "more": false})),
+            "/people/77/statuses" if query["p"] == "1" => html(
+                "<div class=\"new-status status-wrapper\" data-atype=\"topic\"><div class=\"title\">\
+                 <a href=\"https://www.douban.com/topic/40/?_spm_id=QUJD\"}>今天重读译本</a></div>\
+                 <span class=\"created_at\" title=\"2026-03-01 00:00:00\"></span></div>"
+                    .into(),
+            ),
+            "/people/77/statuses" => html(String::new()),
+            _ => None,
+        },
+    }
 }
 
 fn parse_form(text: &str) -> BTreeMap<String, String> {
@@ -1828,4 +1977,216 @@ fn kinds_never_synced_are_pointed_out_once() {
     assert!(!notices(&["list"]).contains("还没有同步过"));
     assert!(notices(&["list", "--kind", "music"]).contains("音乐还没有同步过"));
     assert!(!notices(&["list", "--kind", "book"]).contains("还没有同步过"));
+}
+
+fn world_with_articles() -> World {
+    let w = World::new();
+    let user = json!({"type": "user", "id": "77", "name": "某人"});
+    let other = json!({"type": "user", "id": "78", "name": "别人"});
+    let group = |id: &str, name: &str| json!({"type": "group", "id": id, "name": name});
+    w.site.lock().unwrap().articles = vec![
+        (
+            "topic",
+            "10",
+            json!({
+                "id": "10", "title": "译本怎么选", "abstract": "想读康德", "user": user, "group": group("99", "读书&写作"),
+                "url": "https://www.douban.com/group/topic/10/?_spm_id=QUJD", "like_count": 5,
+                "create_time": "2026-01-01 00:00:00", "content": "<p>三大批判的<b>译本</b></p>",
+            }),
+        ),
+        (
+            "topic",
+            "11",
+            json!({
+                "id": "11", "title": "求推荐译者", "abstract": "", "user": other, "group": group("98", "别的小组"),
+                "url": "https://www.douban.com/group/topic/11/?_spm_id=REVG",
+                "create_time": "2026-01-05 00:00:00", "content": "<p>哪个康德译本好？</p>",
+            }),
+        ),
+        (
+            "note",
+            "20",
+            json!({
+                "id": "20", "title": "康德译本比较", "abstract": "几种", "user": user, "likers_count": 9,
+                "url": "https://www.douban.com/note/20/",
+                "create_time": "2025-01-01 00:00:00", "content": "<h2>甲</h2><p>正文</p>",
+            }),
+        ),
+        (
+            "note",
+            "21",
+            json!({
+                "id": "21", "title": "译事杂记", "abstract": "无关", "user": user,
+                "url": "https://www.douban.com/note/21/",
+                "create_time": "2024-01-01 00:00:00", "content": "<p>也没有提到</p>",
+            }),
+        ),
+        (
+            "review",
+            "30",
+            json!({
+                "id": "30", "title": "好书", "abstract": "康德的这个译本很好", "user": other,
+                "subject": {"title": "活着"}, "uri": "douban://douban.com/review/30",
+                "create_time": "2023-01-01 00:00:00", "content": "<p>正文</p>",
+            }),
+        ),
+    ];
+    w
+}
+
+/// 结果的 ID 和相符之处。
+fn matches(found: &Value) -> Vec<(&str, &str)> {
+    let posts = found["posts"].as_array().unwrap().iter();
+    posts
+        .map(|p| (p["id"].as_str().unwrap(), p["match"].as_str().unwrap()))
+        .collect()
+}
+
+#[test]
+fn articles_from_every_source_are_merged_and_verified() {
+    let w = world_with_articles();
+    let found = w.ok(&["search", "康德", "译本", "--kind", "社区"]);
+    assert_eq!(
+        matches(&found),
+        [
+            ("20", "title"),
+            ("10", "text"),
+            ("30", "text"),
+            ("11", "unchecked"),
+            ("21", "unchecked")
+        ]
+    );
+    // 几个入口各给出一部分信息。
+    let topic = &found["posts"][1];
+    assert_eq!(topic["about"], "读书&写作");
+    assert_eq!(topic["author"]["name"], "某人");
+    assert_eq!(
+        topic["url"],
+        "https://www.douban.com/group/topic/10/?_spm_id=QUJD"
+    );
+    assert_eq!(found["by_match"]["unchecked"], 2);
+
+    // 读正文后，相符的留下，不相符的去掉；读过的不再读。
+    for _ in 0..2 {
+        let found = w.ok(&["search", "康德 译本", "--kind", "社区", "--full"]);
+        assert_eq!(
+            matches(&found),
+            [
+                ("20", "title"),
+                ("10", "text"),
+                ("30", "text"),
+                ("11", "text")
+            ]
+        );
+        assert_eq!(found["posts"][3]["passage"], "哪个康德译本好？");
+    }
+    assert_eq!(w.site.lock().unwrap().articles_read, ["11", "21"]);
+
+    let exact = w.ok(&[
+        "search",
+        "\"康德译本\"",
+        "--kind",
+        "note,review",
+        "--sort",
+        "time",
+    ]);
+    assert_eq!(matches(&exact)[0], ("20", "title"));
+    assert_eq!(exact["by_match"]["unchecked"], 2);
+}
+
+#[test]
+fn articles_are_searched_within_a_group_person_or_work() {
+    let w = world_with_articles();
+    // 小组可以写名字、ID 或链接。
+    for group in ["写作", "99", "https://www.douban.com/group/99/?ref=x"] {
+        let found = w.ok(&["search", "译本", "--group", group]);
+        assert_eq!(matches(&found), [("10", "title")], "{group}");
+    }
+    let link = "https://www.douban.com/people/someone/";
+    let found = w.ok(&["search", "译本", "--by", link]);
+    assert_eq!(matches(&found), [("20", "title"), ("40", "title")]);
+    let found = w.ok(&["search", "译", "--by", link, "--group", "98"]);
+    assert_eq!(found["total"], 0);
+    let found = w.ok(&["search", "译本", "--about", "4"]);
+    assert_eq!(matches(&found), [("30", "text")]);
+    assert_eq!(found["posts"][0]["about"], "活着");
+
+    for args in [
+        &["search", "译本", "--by", link, "--kind", "帖子"][..],
+        &["search", "译本", "--group", "没加入的组"],
+        &["search", "译本", "--group", "99", "--kind", "日记"],
+        &["search", "译本", "--kind", "图书,日记"],
+        &["search", "译本", "--kind", "图书", "--by", link],
+        &["search", "译本", "--full"],
+        &["search", "译本", "-o", "a.xlsx"],
+        &["search", "译本", "--kind", "社区", "-o", "a.txt"],
+    ] {
+        w.fails(args, 2, "invalid_input");
+    }
+}
+
+#[test]
+fn a_blocked_source_does_not_lose_the_others() {
+    let w = world_with_articles();
+    w.site.lock().unwrap().mixed_left = Some(0);
+    let (code, body) = w.run(&["search", "康德译本", "--kind", "社区"]);
+    assert_eq!(code, 0);
+    assert_eq!(matches(&body["data"])[0], ("20", "title"));
+    assert!(body["notices"].to_string().contains("综合搜索"), "{body}");
+    // 只有这一个入口时，如实报告被限流。
+    w.fails(&["search", "康德译本", "--kind", "评论"], 4, "blocked");
+}
+
+#[test]
+fn articles_are_read_in_full_and_saved() {
+    let w = world_with_articles();
+    let (topic, note) = (
+        "https://www.douban.com/group/topic/10/?_spm_id=QUJD",
+        "https://www.douban.com/note/20/",
+    );
+    let shown = w.ok(&["show", topic]);
+    assert_eq!(shown["posts"][0]["text"], "三大批判的译本");
+    assert_eq!(shown["posts"][0]["comments"], Value::Null);
+    let shown = w.ok(&["show", topic, "--replies"]);
+    let comments = &shown["posts"][0]["comments"];
+    assert_eq!(comments[0]["text"], "说得好");
+    assert_eq!(comments[1]["reply_to"], "读者");
+
+    let saved = w.ok(&["show", topic, note, "-o", "文章"]);
+    assert_eq!(saved["posts"].as_array().unwrap().len(), 2);
+    let text = std::fs::read_to_string(w.path("文章/康德译本比较 20.md")).unwrap();
+    assert!(
+        text.starts_with("# 康德译本比较\n\n- 作者：某人\n"),
+        "{text}"
+    );
+    assert!(
+        text.contains(note) && text.ends_with("## 甲\n\n正文\n"),
+        "{text}"
+    );
+    w.fails(&["show", note, "-o", "文章"], 2, "invalid_input");
+    w.ok(&["show", note, "-o", "文章", "--force"]);
+
+    // 缺少来源标记的链接打不开，一篇失败不影响其他篇。
+    let bare = "https://www.douban.com/group/topic/10/";
+    w.fails(&["show", bare], 2, "invalid_input");
+    let (code, body) = w.run(&["show", bare, note]);
+    assert_eq!(code, 5);
+    assert_eq!(body["data"]["posts"][0]["id"], "20");
+    assert_eq!(body["data"]["failed"][0]["url"], bare);
+    w.fails(&["show", note, "4"], 2, "invalid_input");
+
+    let found = w.ok(&[
+        "search",
+        "译本",
+        "--kind",
+        "日记",
+        "-o",
+        "结果.csv",
+        "--limit",
+        "1",
+    ]);
+    assert_eq!(found["posts"].as_array().unwrap().len(), 1);
+    let table = std::fs::read_to_string(w.path("结果.csv")).unwrap();
+    assert!(table.contains("日记,康德译本比较,某人"), "{table}");
+    w.ok(&["search", "译本", "--kind", "日记", "-o", "结果.xlsx"]);
 }

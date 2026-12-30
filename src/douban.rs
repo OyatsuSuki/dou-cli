@@ -1,4 +1,5 @@
 use crate::error::{Error, Result};
+use crate::html::{between, unescape};
 use crate::model::{EditState, Record, Status, StatusWord, Work, WorkKind, normalize_comment};
 use crate::session::Session;
 use crate::tagging::Details;
@@ -20,10 +21,10 @@ pub fn test_server() -> Option<String> {
         .filter(|url| url.starts_with("http://127.0.0.1:"))
 }
 
-struct Hosts {
+pub(crate) struct Hosts {
     mobile: String,
     accounts: String,
-    www: String,
+    pub(crate) www: String,
     book: String,
     movie: String,
     music: String,
@@ -44,11 +45,21 @@ impl Hosts {
             search: host("search"),
         }
     }
+
+    /// 这类作品的网页所在的站点。
+    pub(crate) fn of_kind(&self, kind: WorkKind) -> &str {
+        match kind {
+            WorkKind::Book => &self.book,
+            WorkKind::Movie | WorkKind::Tv => &self.movie,
+            WorkKind::Music => &self.music,
+            WorkKind::Game => &self.www,
+        }
+    }
 }
 
 pub struct Douban {
     agent: ureq::Agent,
-    hosts: Hosts,
+    pub(crate) hosts: Hosts,
     session: Option<Session>,
     interval: Duration,
     last_request: Cell<Option<Instant>>,
@@ -97,7 +108,7 @@ impl Douban {
         }
     }
 
-    fn session(&self) -> Result<&Session> {
+    pub(crate) fn session(&self) -> Result<&Session> {
         self.session
             .as_ref()
             .ok_or_else(|| Error::Auth("还没有登录".into()))
@@ -192,11 +203,27 @@ impl Douban {
         })
     }
 
-    fn api(&self, path: &str, form: Option<&[(&str, String)]>) -> Result<Value> {
+    pub(crate) fn api(&self, path: &str, form: Option<&[(&str, String)]>) -> Result<Value> {
         let url = format!("{}/rexxar/api/v2/{path}", self.hosts.mobile);
         let cookie = self.session()?.cookie_header();
         let reply = self.send(&url, &self.hosts.mobile, true, Some(&cookie), form)?;
         read_json(&reply)
+    }
+
+    /// 登录后看到的桌面网页。
+    pub(crate) fn web_page(&self, host: &str, path: &str) -> Result<String> {
+        let cookie = self.session()?.cookie_header();
+        let url = format!("{host}/{path}");
+        let reply = self.send(&url, host, false, Some(&cookie), None)?;
+        match reply.status {
+            200 => Ok(reply.body),
+            403 => Err(Error::Blocked("HTTP 403".into())),
+            _ if reply.location.contains("/login") => Err(Error::Auth("登录已失效".into())),
+            status => Err(Error::Api {
+                status,
+                message: "读取网页失败".into(),
+            }),
+        }
     }
 
     /// 当前账号在一个栏目里某一状态的一页记录，包含仅自己可见的。
@@ -242,18 +269,11 @@ impl Douban {
         let mut ids = Vec::new();
         let first = start / WEB_PAGE_SIZE * WEB_PAGE_SIZE;
         for offset in (first..start + PAGE_SIZE).step_by(WEB_PAGE_SIZE) {
-            let url = format!(
-                "{host}/people/{}/{name}?sort=time&start={offset}&mode=grid",
+            let path = format!(
+                "people/{}/{name}?sort=time&start={offset}&mode=grid",
                 session.user_id
             );
-            let reply = self.send(&url, host, false, Some(&session.cookie_header()), None)?;
-            if reply.status != 200 {
-                return Err(Error::Api {
-                    status: reply.status,
-                    message: "读取网页列表失败".into(),
-                });
-            }
-            ids.extend(list_item_ids(&reply.body));
+            ids.extend(list_item_ids(&self.web_page(host, &path)?));
         }
         Ok(ids)
     }
@@ -410,19 +430,14 @@ impl Douban {
         read_json(&self.send(&url, mobile, true, Some(&cookie), Some(&form))?).map(drop)
     }
 
-    fn ck(&self) -> Result<String> {
+    pub(crate) fn ck(&self) -> Result<String> {
         let ck = self.session()?.ck.clone();
         ck.ok_or_else(|| Error::Auth("登录信息缺少写入所需的 ck".into()))
     }
 
     /// 桌面网页的标记表单（HTML），只用于诊断。
     pub fn mark_form(&self, kind: WorkKind, id: &str) -> Result<String> {
-        let host = match kind {
-            WorkKind::Book => &self.hosts.book,
-            WorkKind::Movie | WorkKind::Tv => &self.hosts.movie,
-            WorkKind::Music => &self.hosts.music,
-            WorkKind::Game => &self.hosts.www,
-        };
+        let host = self.hosts.of_kind(kind);
         let url = format!("{host}/j/subject/{id}/interest?interest=collect");
         let cookie = self.session()?.cookie_header();
         let form = read_json(&self.send(&url, host, false, Some(&cookie), None)?)?;
@@ -611,10 +626,7 @@ fn split_year(title: &str) -> (String, String) {
 
 /// 全站搜索里的一个游戏。
 fn parse_found_game(html: &str) -> Option<Work> {
-    let between = |start: &str, end: &str| {
-        let rest = html.split_once(start)?.1;
-        Some(unescape(rest.split_once(end)?.0.trim()))
-    };
+    let between = |start: &str, end: &str| Some(unescape(between(html, start, end)?.trim()));
     let id = html.split_once("sid: ")?.1;
     let id: String = id.chars().take_while(char::is_ascii_digit).collect();
     // “游戏 / 动作 / 冒险 PC / Mac”：类型和平台之间没有可靠的分界，合在一起。
@@ -630,19 +642,6 @@ fn parse_found_game(html: &str) -> Option<Work> {
         rating_count: count.unwrap_or_default(),
         ..Work::default()
     })
-}
-
-fn unescape(html: &str) -> String {
-    [
-        ("&lt;", "<"),
-        ("&gt;", ">"),
-        ("&quot;", "\""),
-        ("&#39;", "'"),
-        ("&#34;", "\""),
-        ("&amp;", "&"),
-    ]
-    .iter()
-    .fold(html.to_string(), |text, (from, to)| text.replace(from, to))
 }
 
 fn split(text: &str, separator: &str) -> Vec<String> {
@@ -673,7 +672,7 @@ fn score(rating: &Value) -> Option<f64> {
     rating["value"].as_f64().filter(|v| *v > 0.0)
 }
 
-fn encode(text: &str) -> String {
+pub(crate) fn encode(text: &str) -> String {
     text.bytes()
         .map(|b| match b {
             b'0'..=b'9' | b'A'..=b'Z' | b'a'..=b'z' | b'-' | b'.' | b'_' | b'~' => {
@@ -684,7 +683,7 @@ fn encode(text: &str) -> String {
         .collect()
 }
 
-fn text(value: &Value) -> String {
+pub(crate) fn text(value: &Value) -> String {
     value.as_str().unwrap_or_default().trim().to_string()
 }
 
