@@ -1,6 +1,7 @@
 use crate::error::{Error, Result};
 use crate::model::{EditState, Record, Status, WorkKind, normalize_comment};
 use crate::session::Session;
+use crate::tagging::Details;
 use serde_json::Value;
 use std::cell::Cell;
 use std::collections::BTreeMap;
@@ -95,7 +96,27 @@ impl Douban {
             .ok_or_else(|| Error::Auth("还没有登录".into()))
     }
 
+    /// 读取遇到网络错误时再试两次。写入不在这里重试：断网时不知道豆瓣有没有收到。
     fn send(
+        &self,
+        url: &str,
+        origin: &str,
+        mobile: bool,
+        cookie: Option<&str>,
+        form: Option<&[(&str, String)]>,
+    ) -> Result<Reply> {
+        for wait in [2, 5] {
+            match self.send_once(url, origin, mobile, cookie, form) {
+                Err(Error::Network(_)) if form.is_none() => {
+                    std::thread::sleep(self.interval * wait);
+                }
+                other => return other,
+            }
+        }
+        self.send_once(url, origin, mobile, cookie, form)
+    }
+
+    fn send_once(
         &self,
         url: &str,
         origin: &str,
@@ -248,6 +269,20 @@ impl Douban {
     pub fn raw_interest(&self, kind: WorkKind, id: &str) -> Result<Value> {
         let ck = self.ck()?;
         self.api(&format!("{}/{id}/interest?ck={ck}", kind.as_str()), None)
+    }
+
+    /// 归类用的线索：简介、丛书、译者，以及其他用户常用的标签。
+    pub fn details(&self, kind: WorkKind, id: &str) -> Result<Details> {
+        let path = format!("{}/{id}", kind.as_str());
+        let work = self.api(&path, None)?;
+        let common = self.api(&format!("{path}/tags"), None)?;
+        Ok(Details {
+            subtitle: list(&work["book_subtitle"]).join(" "),
+            intro: text(&work["intro"]),
+            series: text(&work["book_series"]["title"]),
+            translators: list(&work["translator"]),
+            common_tags: list(&common["tags"]),
+        })
     }
 
     /// 参数以豆瓣移动网页自己的标记脚本为准（`talion/js/card/interest.js`）：

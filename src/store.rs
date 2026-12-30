@@ -1,7 +1,9 @@
 use crate::error::Result;
 use crate::model::{EditState, Record, Status, WorkKind};
+use crate::tagging::{Details, Tag};
 use rusqlite::{Connection, OptionalExtension, Row, params};
 use serde::Serialize;
+use std::collections::HashMap;
 use std::path::Path;
 
 const SCHEMA: &str = "
@@ -21,6 +23,13 @@ CREATE TABLE IF NOT EXISTS writes (
     kind TEXT NOT NULL, id TEXT NOT NULL, title TEXT NOT NULL,
     before TEXT, after TEXT, outcome TEXT NOT NULL, error TEXT,
     marked_at_before TEXT, marked_at_after TEXT
+);
+CREATE TABLE IF NOT EXISTS details (
+    kind TEXT NOT NULL, id TEXT NOT NULL, data TEXT NOT NULL,
+    PRIMARY KEY (kind, id)
+);
+CREATE TABLE IF NOT EXISTS tags (
+    name TEXT PRIMARY KEY, tag_group TEXT NOT NULL, aliases TEXT NOT NULL
 );
 CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
 PRAGMA user_version = 1;
@@ -141,6 +150,58 @@ impl Store {
             "INSERT OR REPLACE INTO read_dates VALUES (?1, ?2, ?3)",
             [kind.as_str(), id, date],
         )?;
+        Ok(())
+    }
+
+    pub fn save_details(&self, kind: WorkKind, id: &str, details: &Details) -> Result<()> {
+        self.db.execute(
+            "INSERT OR REPLACE INTO details VALUES (?1, ?2, ?3)",
+            [kind.as_str(), id, &serde_json::to_string(details)?],
+        )?;
+        Ok(())
+    }
+
+    /// 已收集的归类线索，按作品 ID。
+    pub fn details(&self, kind: WorkKind) -> Result<HashMap<String, Details>> {
+        let mut query = self
+            .db
+            .prepare("SELECT id, data FROM details WHERE kind = ?1")?;
+        let rows = query.query_map([kind.as_str()], |row| {
+            Ok((row.get(0)?, json_column(row, "data")?))
+        })?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    /// 用户批准过的标签。
+    pub fn tags(&self) -> Result<Vec<Tag>> {
+        let mut query = self
+            .db
+            .prepare("SELECT name, tag_group, aliases FROM tags ORDER BY rowid")?;
+        let rows = query.query_map([], |row| {
+            Ok(Tag {
+                name: row.get("name")?,
+                group: json_column(row, "tag_group")?,
+                aliases: json_column(row, "aliases")?,
+            })
+        })?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    /// 用新的标签表替换旧的。
+    pub fn save_tags(&mut self, tags: &[Tag]) -> Result<()> {
+        let tx = self.db.transaction()?;
+        tx.execute("DELETE FROM tags", [])?;
+        for tag in tags {
+            tx.execute(
+                "INSERT INTO tags VALUES (?1, ?2, ?3)",
+                [
+                    &tag.name,
+                    &serde_json::to_string(&tag.group)?,
+                    &serde_json::to_string(&tag.aliases)?,
+                ],
+            )?;
+        }
+        tx.commit()?;
         Ok(())
     }
 

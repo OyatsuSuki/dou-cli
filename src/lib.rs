@@ -8,4 +8,7 @@ pub mod paths;
 pub mod plan;
 pub mod session;
 pub mod store;
+pub mod table;
+pub mod tagging;
+pub mod tagtable;
 pub mod update;

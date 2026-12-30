@@ -7,12 +7,14 @@ use dou_cli::error::{Error, Result, invalid};
 use dou_cli::login::login_by_qr;
 use dou_cli::model::{EditState, Patch, Record, Status, WorkKind, parse_read_date, parse_tags};
 use dou_cli::paths::Paths;
-use dou_cli::plan::{self, Plan};
+use dou_cli::plan::{self, Plan, Prefill, UNSURE};
 use dou_cli::session::Session;
 use dou_cli::store::{Filter, Store};
+use dou_cli::tagging::{self, Details, Group, Tag};
+use dou_cli::tagtable;
 use dou_cli::update::{self, Updater};
 use serde_json::{Value, json};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
@@ -24,7 +26,10 @@ const EXACT: Effects = Effects {
     date_policy: DatePolicy::Accept,
     broadcast: false,
     keep_comment: true,
+    allow_new_tags: true,
 };
+
+const NO_TAGS: &str = "你在豆瓣上还没有标签。可以申请新建：先 dou tag collect 收集线索，再 dou tag propose 导出标签表供勾选";
 
 /// 豆瓣图书记录管理。默认输出 JSON；修改类命令默认只预览，加 --apply 才写入。
 #[derive(Parser)]
@@ -65,8 +70,11 @@ enum Command {
         #[arg(long, conflicts_with = "limit")]
         all: bool,
     },
-    /// 列出标签库和使用次数
+    /// 列出标签库、使用次数和批准过的标签
     Tags,
+    /// 给书归类：收集线索、批准标签、生成带标签的清单
+    #[command(subcommand)]
+    Tag(TagCommand),
     /// 备份本地记录到 .json 或 .csv 文件
     Export {
         #[arg(short, long)]
@@ -122,6 +130,58 @@ enum Command {
     },
     /// 诊断：查看豆瓣对一本书返回的原始记录和标记表单字段，不会修改
     Inspect { id: String },
+}
+
+#[derive(Subcommand)]
+enum TagCommand {
+    /// 读取每本书的简介、丛书和常用标签，存在本机；中断后重新运行会继续
+    Collect,
+    /// 统计其他用户给这些书打的常用标签
+    Common {
+        /// 只列出至少用在这么多本书上的标签
+        #[arg(long, default_value_t = 5)]
+        min_books: usize,
+    },
+    /// 导出标签表，由用户勾选批准
+    Propose {
+        /// 整理好的候选（CSV：name、group、aliases、note）；省略时直接用常用标签
+        #[arg(long)]
+        from: Option<PathBuf>,
+        /// 新标签至少要适用这么多本书
+        #[arg(long, default_value_t = 5)]
+        min_books: usize,
+        /// 保存位置；省略时存到 plan_dir 目录
+        #[arg(short, long)]
+        output: Option<PathBuf>,
+        /// 覆盖已有文件
+        #[arg(long)]
+        force: bool,
+    },
+    /// 读回用户勾选的标签表
+    Approve { file: PathBuf },
+    /// 列出每本书的线索和按规则得到的标签
+    Books {
+        #[command(flatten)]
+        filter: FilterArgs,
+        #[arg(long, default_value_t = 0)]
+        offset: usize,
+        #[arg(long, default_value_t = 50)]
+        limit: usize,
+    },
+    /// 生成填好标签的修改清单，不会写入豆瓣
+    Assign {
+        #[command(flatten)]
+        filter: FilterArgs,
+        /// 选定的标签（CSV：id、tags、unsure）；省略时用规则得到的标签
+        #[arg(long)]
+        from: Option<PathBuf>,
+        /// 保存位置；省略时存到 plan_dir 目录
+        #[arg(short, long)]
+        output: Option<PathBuf>,
+        /// 覆盖已有文件
+        #[arg(long)]
+        force: bool,
+    },
 }
 
 #[derive(Subcommand)]
@@ -229,6 +289,9 @@ struct EffectArgs {
     /// 本次改状态时，把旧短评带到新状态
     #[arg(long)]
     keep_comment: bool,
+    /// 用户已同意本次新建标签
+    #[arg(long)]
+    allow_new_tags: bool,
 }
 
 struct Output {
@@ -334,6 +397,7 @@ fn dispatch(app: &mut App, command: Command) -> Result<Output> {
             Ok(out)
         }
         Command::Tags => app.tags(),
+        Command::Tag(command) => app.tag(command),
         Command::Export { output, force } => {
             let records = app.store()?.records(KIND)?;
             let text = match output.extension().and_then(|e| e.to_str()) {
@@ -350,19 +414,12 @@ fn dispatch(app: &mut App, command: Command) -> Result<Output> {
             force,
         }) => {
             let records = app.select(&filter)?;
-            let output = match output {
-                Some(path) => path,
-                None => {
-                    let dir = app.plan_dir()?;
-                    std::fs::create_dir_all(&dir)?;
-                    let scope = filter.status.as_deref().map(Status::parse).transpose()?;
-                    let time = chrono::Local::now().format("%Y%m%d-%H%M%S");
-                    let scope = scope.map_or("all", Status::as_str);
-                    dir.join(format!("{scope}-{time}.xlsx"))
-                }
-            };
+            let scope = filter.status.as_deref().map(Status::parse).transpose()?;
+            let output = app.output_path(output, scope.map_or("all", Status::as_str))?;
             let content = match output.extension().and_then(|e| e.to_str()) {
-                Some("xlsx") => plan::write_plan_xlsx(&records, app.config.broadcast()?)?,
+                Some("xlsx") => {
+                    plan::write_plan_xlsx(&records, app.config.broadcast()?, &HashMap::new())?
+                }
                 Some("csv") => plan::write_plan(&records)?.into_bytes(),
                 _ => return invalid("清单文件要以 .xlsx 或 .csv 结尾"),
             };
@@ -463,20 +520,22 @@ impl App {
         let mut records: BTreeMap<String, Record> = BTreeMap::new();
         let mut notices = Vec::new();
         for status in Status::ALL {
-            let (mut start, mut got, mut short_pages) = (0, 0, Vec::new());
+            // 翻页期间列表变化会让同一本书出现两次，所以按 ID 计数。
+            let (mut start, mut ids, mut short_pages) = (0, BTreeSet::new(), Vec::new());
             let total = loop {
                 let page = douban.my_records(KIND, status, start)?;
                 if page.records.len() < PAGE_SIZE.min(page.total.saturating_sub(start)) {
                     short_pages.push(start);
                 }
-                got += page.records.len();
+                ids.extend(page.records.iter().map(|r| r.id.clone()));
                 records.extend(page.records.into_iter().map(|r| (r.id.clone(), r)));
                 start += PAGE_SIZE;
-                eprintln!("{}：{got}/{}", status.label(), page.total);
+                eprintln!("{}：{}/{}", status.label(), ids.len(), page.total);
                 if start >= page.total {
                     break page.total;
                 }
             };
+            let mut got = ids.len();
             let mut problem = String::new();
             match find_omitted(&douban, status, &short_pages, &records) {
                 Ok(found) => {
@@ -565,7 +624,12 @@ impl App {
             .iter()
             .map(|(tag, count)| json!({"tag": tag, "count": count}))
             .collect();
-        let mut out: Output = json!({"tags": tags, "untagged_records": untagged}).into();
+        let approved = self.store()?.tags()?;
+        let mut out: Output =
+            json!({"tags": tags, "approved": approved, "untagged_records": untagged}).into();
+        if tags.is_empty() && approved.is_empty() {
+            out.notices.push(NO_TAGS.into());
+        }
         out.table = Some(table);
         Ok(out)
     }
@@ -577,13 +641,29 @@ impl App {
         })
     }
 
-    fn run_plan(&self, file: &Path, write: &WriteArgs, effects: &EffectArgs) -> Result<Output> {
+    /// 没有指定保存位置时，在清单目录里按用途和时间命名。
+    fn output_path(&self, output: Option<PathBuf>, name: &str) -> Result<PathBuf> {
+        if let Some(path) = output {
+            return Ok(path);
+        }
+        let dir = self.plan_dir()?;
+        std::fs::create_dir_all(&dir)?;
+        let time = chrono::Local::now().format("%Y%m%d-%H%M%S");
+        Ok(dir.join(format!("{name}-{time}.xlsx")))
+    }
+
+    /// 只写文件名时，也到清单目录里找。
+    fn find_file(&self, file: &Path) -> Result<PathBuf> {
         let in_plan_dir = self.plan_dir()?.join(file);
-        let file = if !file.exists() && in_plan_dir.exists() {
-            &in_plan_dir
+        Ok(if !file.exists() && in_plan_dir.exists() {
+            in_plan_dir
         } else {
-            file
-        };
+            file.to_path_buf()
+        })
+    }
+
+    fn run_plan(&self, file: &Path, write: &WriteArgs, effects: &EffectArgs) -> Result<Output> {
+        let file = &self.find_file(file)?;
         let Plan {
             mut changes,
             by_color,
@@ -638,6 +718,194 @@ impl App {
         };
         let effects = self.effects(effects)?;
         self.write_live("write_single", vec![change], write, effects)
+    }
+
+    fn tag(&self, command: TagCommand) -> Result<Output> {
+        match command {
+            TagCommand::Collect => self.collect(),
+            TagCommand::Common { min_books } => {
+                let store = self.store()?;
+                let mut tags = tagtable::common_tags(&store.records(KIND)?, &store.details(KIND)?);
+                tags.retain(|t| t.books >= min_books);
+                Ok(json!({"tags": tags}).into())
+            }
+            TagCommand::Propose {
+                from,
+                min_books,
+                output,
+                force,
+            } => {
+                let store = self.store()?;
+                let (records, details) = (store.records(KIND)?, store.details(KIND)?);
+                let proposed = match &from {
+                    Some(file) => tagtable::read_proposal(file)?,
+                    None => tagtable::common_tags(&records, &details)
+                        .into_iter()
+                        .filter_map(|t| Tag::new(&t.tag, Group::Subject, "").ok())
+                        .map(|t| (t, "其他用户的常用标签，未整理".into()))
+                        .collect(),
+                };
+                let (rows, too_few) =
+                    tagtable::candidates(&store.tags()?, proposed, &records, &details, min_books)?;
+                if rows.is_empty() {
+                    return invalid("没有候选标签。请先运行 dou tag collect 收集线索");
+                }
+                let output = self.output_path(output, "tags")?;
+                write_file(&output, &tagtable::write_xlsx(&rows)?, force)?;
+                Ok(json!({
+                    "file": absolute(&output), "tags": rows, "too_few_books": too_few,
+                })
+                .into())
+            }
+            TagCommand::Approve { file } => {
+                let mut store = self.store()?;
+                let tags = tagtable::read_approved(&self.find_file(&file)?, &store.tags()?)?;
+                store.save_tags(&tags)?;
+                Ok(json!({"approved": tags}).into())
+            }
+            TagCommand::Books {
+                filter,
+                offset,
+                limit,
+            } => {
+                let records = self.select(&filter)?;
+                let store = self.store()?;
+                let (tags, details) = (store.tags()?, store.details(KIND)?);
+                let books: Vec<_> = records
+                    .iter()
+                    .skip(offset)
+                    .take(limit)
+                    .map(|r| {
+                        let known = details.get(&r.id);
+                        let details = known.cloned().unwrap_or_default();
+                        json!({
+                            "id": r.id, "title": r.title, "authors": r.authors, "press": r.press,
+                            "pubdate": r.pubdate, "tags": r.state.tags,
+                            "suggested": tagging::suggest(&tags, r, &details),
+                            "collected": known.is_some(), "details": details,
+                        })
+                    })
+                    .collect();
+                Ok(json!({"total": records.len(), "books": books}).into())
+            }
+            TagCommand::Assign {
+                filter,
+                from,
+                output,
+                force,
+            } => self.assign(&filter, from.as_deref(), output, force),
+        }
+    }
+
+    fn collect(&self) -> Result<Output> {
+        let store = self.store()?;
+        let known = store.details(KIND)?;
+        let mut records = store.records(KIND)?;
+        let total = records.len();
+        records.retain(|r| !known.contains_key(&r.id));
+        let douban = self.douban()?;
+        let (mut collected, mut failed) = (0, Vec::new());
+        for (done, record) in (1..).zip(&records) {
+            match douban.details(KIND, &record.id) {
+                Ok(details) => {
+                    store.save_details(KIND, &record.id, &details)?;
+                    collected += 1;
+                }
+                Err(e) if e.is_local_to_work() => {
+                    failed.push(
+                        json!({"id": record.id, "title": record.title, "error": e.to_string()}),
+                    );
+                }
+                Err(e) => {
+                    eprintln!("已保存 {collected} 本，重新运行会从这里继续");
+                    return Err(e);
+                }
+            }
+            if done % 20 == 0 || done == records.len() {
+                eprintln!("[{done}/{}] {}", records.len(), record.title);
+            }
+        }
+        Ok(json!({
+            "books": total, "collected": collected, "already_had": known.len(), "failed": failed,
+        })
+        .into())
+    }
+
+    fn assign(
+        &self,
+        filter: &FilterArgs,
+        from: Option<&Path>,
+        output: Option<PathBuf>,
+        force: bool,
+    ) -> Result<Output> {
+        let mut records = self.select(filter)?;
+        let store = self.store()?;
+        let (tags, details) = (store.tags()?, store.details(KIND)?);
+        if tags.is_empty() {
+            return invalid(
+                "还没有批准过标签。请先用 dou tag propose 导出标签表，勾选后运行 dou tag approve",
+            );
+        }
+        let picks = from.map(tagtable::read_picks).transpose()?;
+        if let Some(picks) = &picks {
+            let known: BTreeSet<&str> = records.iter().map(|r| r.id.as_str()).collect();
+            if let Some(id) = picks.keys().find(|id| !known.contains(id.as_str())) {
+                return invalid(format!("归类结果里的作品 {id} 不在所选范围内"));
+            }
+            records.retain(|r| picks.contains_key(&r.id));
+        }
+
+        let mut prefill = HashMap::new();
+        let mut usage: BTreeMap<String, usize> = BTreeMap::new();
+        let (mut unsure, mut untagged) = (0, 0);
+        for record in &records {
+            let empty = Details::default();
+            let details = details.get(&record.id).unwrap_or(&empty);
+            let clues = tagging::suggest(&tags, record, details);
+            let pick = picks.as_ref().and_then(|p| p.get(&record.id));
+            let picked = match pick {
+                Some(pick) => pick.tags.clone(),
+                None => clues.iter().map(|c| c.tag.clone()).collect(),
+            };
+            let merged = tagging::merge(&tags, &record.state.tags, &picked)
+                .map_err(|e| Error::Invalid(format!("《{}》：{e}", record.title)))?;
+            let basis: Vec<_> = clues
+                .iter()
+                .filter(|c| merged.contains(&c.tag))
+                .map(|c| format!("{}（{}）", c.tag, c.basis))
+                .collect();
+            let doubt = match pick {
+                _ if merged.is_empty() => "没有合适的标签",
+                Some(pick) => &pick.unsure,
+                None => "",
+            };
+            let mut note = basis.join("、");
+            if !doubt.is_empty() {
+                unsure += 1;
+                note = format!("{UNSURE}：{doubt}。{note}");
+            }
+            untagged += usize::from(merged.is_empty());
+            for tag in &merged {
+                *usage.entry(tag.clone()).or_default() += 1;
+            }
+            // 没有变化的不填，执行时会跳过。
+            let changed = merged != record.state.tags;
+            prefill.insert(
+                record.id.clone(),
+                Prefill {
+                    tags: if changed { merged } else { Vec::new() },
+                    note,
+                },
+            );
+        }
+        let output = self.output_path(output, "tagged")?;
+        let content = plan::write_plan_xlsx(&records, self.config.broadcast()?, &prefill)?;
+        write_file(&output, &content, force)?;
+        Ok(json!({
+            "file": absolute(&output), "books": records.len(),
+            "to_check": unsure, "untagged": untagged, "usage": usage,
+        })
+        .into())
     }
 
     fn update(&self, check: bool, background: bool) -> Result<Output> {
@@ -704,6 +972,7 @@ impl App {
             },
             broadcast: args.broadcast || (!args.no_broadcast && self.config.broadcast()?),
             keep_comment: args.keep_comment || self.config.keep_comment()?,
+            allow_new_tags: args.allow_new_tags || self.config.allow_new_tags()?,
         })
     }
 
@@ -745,6 +1014,7 @@ impl App {
             .into_iter()
             .map(|r| (r.id.clone(), r))
             .collect();
+        let known_tags = store.tags()?;
         let mut engine = Engine {
             douban: &douban,
             store: &mut store,
@@ -757,13 +1027,27 @@ impl App {
                 Ok(local.get(&change.id).cloned())
             }
         })?;
+        let new_tags = new_tags(&preview, &changes, &local, &known_tags);
+        let new_tags = if effects.allow_new_tags || new_tags.is_empty() {
+            Ok(())
+        } else {
+            Err(Error::NewTags(format!(
+                "会新建 {} 个标签：{}。请先由用户同意，再加 --allow-new-tags；长期允许：dou config set new_tags allow",
+                new_tags.len(),
+                new_tags.into_iter().collect::<Vec<_>>().join("、")
+            )))
+        };
         if !apply {
             // 提前告知，免得到执行时才发现还要做决定。
+            if let Err(e) = &new_tags {
+                notices.push(e.to_string());
+            }
             if let Err(e) = engine.check_date_policy(&preview, &changes) {
                 notices.push(e.to_string());
             }
             return Ok(report_output(preview, notices));
         }
+        new_tags?;
         engine.check_date_policy(&preview, &changes)?;
         let total = changes.len();
         let report = engine.run(&changes, |done, row| {
@@ -827,6 +1111,31 @@ fn find_omitted(
         }
     }
     Ok(found)
+}
+
+/// 改动会用到、而用户既没批准过也没用过的标签。撤销是恢复原样，不算新建。
+fn new_tags(
+    preview: &Report,
+    changes: &[Change],
+    local: &BTreeMap<String, Record>,
+    approved: &[Tag],
+) -> BTreeSet<String> {
+    let known: BTreeSet<&String> = local
+        .values()
+        .flat_map(|r| &r.state.tags)
+        .chain(approved.iter().map(|t| &t.name))
+        .collect();
+    let rows = preview.rows.iter().zip(changes);
+    rows.filter(|(_, change)| matches!(change.target, Target::Patch(_)))
+        .flat_map(|(row, _)| {
+            let old = row.before.iter().flat_map(|b| &b.tags);
+            let old: BTreeSet<_> = old.collect();
+            let after = row.after.iter().flat_map(|a| &a.tags);
+            after.filter(move |t| !old.contains(t))
+        })
+        .filter(|tag| !known.contains(tag))
+        .cloned()
+        .collect()
 }
 
 fn exact_change(

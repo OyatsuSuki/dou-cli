@@ -75,6 +75,12 @@ pub const KEYS: &[Key] = &[
         help: "改状态且没有填写新短评时：separate 新状态的短评为空，旧短评留在标记历史里；keep 把旧短评带到新状态",
     },
     Key {
+        name: "new_tags",
+        default: "ask",
+        kind: Kind::OneOf(&["ask", "allow"]),
+        help: "写入会新建标签时：ask 停下，等用户批准；allow 直接新建",
+    },
+    Key {
         name: "plan_dir",
         default: "",
         kind: Kind::Directory,
@@ -168,6 +174,10 @@ impl Config {
 
     pub fn broadcast(&self) -> Result<bool> {
         Ok(self.get("broadcast")? == "true")
+    }
+
+    pub fn allow_new_tags(&self) -> Result<bool> {
+        Ok(self.get("new_tags")? == "allow")
     }
 
     pub fn keep_comment(&self) -> Result<bool> {

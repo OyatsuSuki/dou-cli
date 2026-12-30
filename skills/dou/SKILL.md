@@ -29,6 +29,15 @@ description: 用 dou 命令查询、备份和修改用户自己的豆瓣图书�
 
 `.xlsx` 清单里，“新状态”格子的颜色也会被识别：绿色为读过，蓝色为在读。按颜色识别时，预览的 `notices` 会写明数量，请和用户核对。
 
+## 用标签归类
+
+1. `dou tags` 查看已有的和批准过的标签。优先复用；一个都没有时告诉用户，经用户同意再申请新标签。
+2. `dou tag collect` 收集线索，每本约 2 秒，中断后重跑会继续。
+3. 申请标签：看 `dou tag common --min-books 3` 和 `dou tag books`，整理出候选 CSV（列 `name,group,aliases,note`）。`group` 为 主题、人物、体裁、语言；`aliases` 用 `|` 分隔，写上同义词和人名的各种写法（包括外文和所有格，如 `Schelling|Schellings`）；去掉“赠书”“已有”这类与内容无关的词。语言标签命名为 德语、英语、法语、日语、意大利语、西班牙语，只标外文书。
+4. `dou tag propose --from <候选>.csv` 导出标签表交给用户勾选。用户填好后运行 `dou tag approve <文件>`。不要替用户勾选。
+5. 逐本归类：分批读 `dou tag books --limit 50 --offset N`，其中 `suggested` 是按规则匹配的结果，可能有错，要结合书名、简介和常用标签判断。每本约 3 到 5 个，没有合适的就留空。结果写成 CSV（列 `id,tags,unsure`），把握不大时在 `unsure` 里写原因。
+6. `dou tag assign --from <结果>.csv` 生成清单，请用户审核，然后按“批量修改”的步骤预览和写入。
+
 ## 修改一本
 
 `dou set <id> --status 读过 --rating 5`，预览后加 `--apply`。
@@ -36,6 +45,7 @@ description: 用 dou 命令查询、备份和修改用户自己的豆瓣图书�
 ## 需要用户决定的情况
 
 - `date_decision_required`：把 `accept` 和 `comment` 的区别告诉用户，由用户选择，再加 `--on-date-change <选项>`；用户希望长期生效时才写入配置。
+- `new_tags_need_approval`：这次写入会新建标签。把标签名告诉用户，同意后加 `--allow-new-tags`。
 - `write_denied`：用户禁止了这类写入。告诉用户，不要自行修改配置。
 - `auth_required`：请用户在自己的终端运行 `dou login` 扫码。
 

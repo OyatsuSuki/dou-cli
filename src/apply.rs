@@ -103,6 +103,8 @@ pub struct Effects {
     pub broadcast: bool,
     /// 改变状态时，是否把旧状态的短评带到新状态。
     pub keep_comment: bool,
+    /// 是否允许写入时新建标签。
+    pub allow_new_tags: bool,
 }
 
 pub struct Engine<'a> {
@@ -237,11 +239,7 @@ impl Engine<'_> {
             marked_at_after: None,
         })?;
 
-        let written = match &after {
-            Some(state) => self.douban.write(kind, id, state, row.broadcast),
-            None => self.douban.delete(kind, id),
-        };
-        if let Err(e) = written {
+        if let Err(e) = self.submit(kind, id, row) {
             // 豆瓣明确拒绝时没有写入；断网等情况则不知道有没有写入。
             let rejected = match e {
                 Error::Api { status, .. } => status < 500,
@@ -279,6 +277,29 @@ impl Engine<'_> {
                 self.store.fail_write(seq, "unverified", &e.to_string())?;
                 Err(e)
             }
+        }
+    }
+
+    /// 提交一次写入。网络中断时先读回现状：已经写入就算成功，确定没写入才再试一次。
+    fn submit(&self, kind: WorkKind, id: &str, row: &Row) -> Result<()> {
+        let send = || match &row.after {
+            Some(state) => self.douban.write(kind, id, state, row.broadcast),
+            None => self.douban.delete(kind, id),
+        };
+        let Err(error) = send() else { return Ok(()) };
+        if !matches!(error, Error::Network(_)) {
+            return Err(error);
+        }
+        let Ok((_, live)) = self.douban.my_record(kind, id) else {
+            return Err(error);
+        };
+        let live = live.as_ref().map(|r| &r.state);
+        if same(live, row.after.as_ref()) {
+            Ok(())
+        } else if same(live, row.before.as_ref()) && !row.broadcast {
+            send()
+        } else {
+            Err(error)
         }
     }
 

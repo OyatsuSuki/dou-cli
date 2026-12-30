@@ -19,6 +19,8 @@ pub enum Error {
     #[error("{0}")]
     DateDecision(String),
     #[error("{0}")]
+    NewTags(String),
+    #[error("{0}")]
     Denied(String),
     #[error("更新失败：{0}")]
     Update(String),
@@ -42,6 +44,7 @@ impl Error {
             Error::Api { .. } => "douban_api",
             Error::Parse(_) => "unexpected_response",
             Error::DateDecision(_) => "date_decision_required",
+            Error::NewTags(_) => "new_tags_need_approval",
             Error::Denied(_) => "write_denied",
             Error::Update(_) => "update_failed",
             Error::Io(_) | Error::Db(_) | Error::Csv(_) | Error::Json(_) => "local_data",
@@ -53,7 +56,7 @@ impl Error {
             Error::Invalid(_) => 2,
             Error::Auth(_) => 3,
             Error::Blocked(_) => 4,
-            Error::DateDecision(_) | Error::Denied(_) => 6,
+            Error::DateDecision(_) | Error::NewTags(_) | Error::Denied(_) => 6,
             _ => 1,
         }
     }

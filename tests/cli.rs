@@ -20,11 +20,22 @@ struct Site {
     /// 网页列表也看不到任何书。
     web_list_empty: bool,
     login_polls: usize,
+    /// 接下来几次请求的回应损坏，客户端读不到结果。
+    drop_replies: Vec<Fault>,
     /// GitHub 上的最新版本：版本号、程序内容、校验文件。
     release: Option<(&'static str, String, String)>,
 }
 
 const COPY: &str = if cfg!(windows) { "copy.exe" } else { "copy" };
+
+#[derive(Clone, Copy, PartialEq)]
+enum Fault {
+    Read,
+    /// 写入没有送达。
+    LostWrite,
+    /// 写入已生效，只是回应丢了。
+    SilentWrite,
+}
 
 struct World {
     home: tempfile::TempDir,
@@ -87,7 +98,7 @@ impl World {
         let home = tempfile::tempdir().unwrap();
         std::fs::write(
             home.path().join("config.toml"),
-            "request_interval_ms = \"0\"\nauto_update = \"off\"\n",
+            "request_interval_ms = \"0\"\nauto_update = \"off\"\nnew_tags = \"allow\"\n",
         )
         .unwrap();
         World { home, url, site }
@@ -169,6 +180,13 @@ impl World {
     }
 }
 
+fn break_reply(request: tiny_http::Request) {
+    use std::io::Write;
+    let mut reply = request.into_writer();
+    let _ = reply.write_all(b"broken\r\n\r\n");
+    let _ = reply.flush();
+}
+
 fn serve(mut request: tiny_http::Request, site: &Mutex<Site>) {
     let mut body = String::new();
     request.as_reader().read_to_string(&mut body).unwrap();
@@ -181,6 +199,19 @@ fn serve(mut request: tiny_http::Request, site: &Mutex<Site>) {
     let form = parse_form(&body);
     let query = parse_form(query);
     let is_post = *request.method() == tiny_http::Method::Post;
+    let dropped = {
+        let mut site = site.lock().unwrap();
+        let next = site.drop_replies.first().copied();
+        let next = next.filter(|fault| is_post == (*fault != Fault::Read));
+        if next.is_some() {
+            site.drop_replies.remove(0);
+        }
+        next
+    };
+    if matches!(dropped, Some(Fault::Read | Fault::LostWrite)) {
+        break_reply(request);
+        return;
+    }
     let (status, value, header) = respond(
         &mut site.lock().unwrap(),
         path,
@@ -189,6 +220,10 @@ fn serve(mut request: tiny_http::Request, site: &Mutex<Site>) {
         is_post,
         logged_in,
     );
+    if dropped.is_some() {
+        break_reply(request);
+        return;
+    }
     let mut response = tiny_http::Response::from_string(match value {
         Value::String(html) => html,
         json => json.to_string(),
@@ -349,6 +384,10 @@ fn respond(
         );
     }
     if let Some(rest) = path.strip_prefix("/rexxar/api/v2/book/") {
+        if let Some(work) = rest.strip_suffix("/tags").and_then(|id| site.works.get(id)) {
+            let tags = work.get("common_tags").cloned().unwrap_or(json!([]));
+            return (200, json!({"tags": tags}), None);
+        }
         let (id, wants_interest) = match rest.strip_suffix("/interest") {
             Some(id) => (id, true),
             None => (rest, false),
@@ -1051,4 +1090,161 @@ fn each_book_can_choose_whether_to_broadcast() {
 
     w.plan("id,new_status,broadcast\n1,wish,也许\n");
     w.fails(&["plan", "run", "plan.csv"], 2, "invalid_input");
+}
+
+#[test]
+fn a_dropped_connection_does_not_stop_or_repeat_a_batch() {
+    let w = World::new();
+    w.plan("id,new_status\n1,done\n2,done\n3,done\n");
+    w.site.lock().unwrap().drop_replies = vec![
+        Fault::Read,
+        Fault::Read,
+        Fault::SilentWrite,
+        Fault::LostWrite,
+    ];
+    let done = w.ok(&[
+        "plan",
+        "run",
+        "plan.csv",
+        "--apply",
+        "--on-date-change",
+        "accept",
+    ]);
+    assert_eq!(done["summary"], json!({"applied": 3}));
+    // 第一本已生效，没有重发；第二本没送达，补发了一次。
+    let sent: Vec<_> = w.posts().into_iter().map(|(path, _)| path).collect();
+    assert_eq!(sent.len(), 3, "{sent:?}");
+}
+
+#[test]
+fn a_lost_broadcast_is_not_sent_again() {
+    let w = World::new();
+    w.site.lock().unwrap().drop_replies = vec![Fault::LostWrite];
+    let args = ["set", "4", "--rating", "5", "--broadcast", "--apply"];
+    let (code, out) = w.run(&args);
+    assert_eq!(code, 5);
+    assert_eq!(out["data"]["summary"], json!({"unverified": 1}));
+    assert!(w.posts().is_empty());
+}
+
+#[test]
+fn new_tags_wait_for_the_users_consent() {
+    let w = World::new();
+    w.ok(&["config", "set", "new_tags", "ask"]);
+    // 已经在用的标签不算新建。
+    w.ok(&["set", "2", "--tags", "小说", "--apply"]);
+
+    let set = ["set", "2", "--tags", "小说 科幻"];
+    let (_, preview) = w.run(&set);
+    assert!(preview["notices"].to_string().contains("科幻"), "{preview}");
+    let apply = [&set[..], &["--apply"]].concat();
+    let message = w.fails(&apply, 6, "new_tags_need_approval");
+    assert!(
+        message.contains("科幻") && !message.contains("小说"),
+        "{message}"
+    );
+    assert_eq!(w.live("2")["tags"], json!(["小说"]));
+
+    w.ok(&[&apply[..], &["--allow-new-tags"]].concat());
+    assert_eq!(w.live("2")["tags"], json!(["小说", "科幻"]));
+}
+
+#[test]
+fn books_are_tagged_with_approved_tags_only() {
+    let w = World::new();
+    w.ok(&["config", "set", "new_tags", "ask"]);
+    {
+        let mut site = w.site.lock().unwrap();
+        site.works.get_mut("1").unwrap()["common_tags"] = json!(["经济学", "赠书"]);
+        site.works.get_mut("2").unwrap()["common_tags"] = json!(["科幻", "刘慈欣"]);
+        site.works.get_mut("3").unwrap()["common_tags"] = json!(["科幻小说"]);
+    }
+    w.fails(&["tag", "assign"], 2, "invalid_input");
+
+    // 中断后从断点继续。
+    w.site.lock().unwrap().drop_replies = vec![Fault::Read; 3];
+    let (code, _) = w.run(&["tag", "collect"]);
+    assert_eq!(code, 1);
+    assert_eq!(w.ok(&["tag", "collect"])["collected"], 4);
+    assert_eq!(w.ok(&["tag", "collect"])["already_had"], 4);
+    let common = w.ok(&["tag", "common", "--min-books", "1"]);
+    assert_eq!(common["tags"].as_array().unwrap().len(), 5);
+
+    std::fs::write(
+        w.path("proposal.csv"),
+        "name,group,aliases,note\n科幻,主题,科幻小说,\n经济学,主题,,太少\n",
+    )
+    .unwrap();
+    let proposed = w.ok(&[
+        "tag",
+        "propose",
+        "--from",
+        "proposal.csv",
+        "--min-books",
+        "2",
+        "-o",
+        "tags.xlsx",
+    ]);
+    assert_eq!(proposed["too_few_books"], json!(["经济学"]));
+    let rows = proposed["tags"].as_array().unwrap();
+    let find = |name: &str| rows.iter().find(|r| r["name"] == name).unwrap();
+    assert_eq!(find("小说")["approved"], true, "已有的标签要复用");
+    assert_eq!(find("科幻")["approved"], false);
+    assert_eq!(find("科幻")["books"], 2);
+
+    // 原样读回：只保留已有的标签。
+    let approved = w.ok(&["tag", "approve", "tags.xlsx"]);
+    assert!(!approved.to_string().contains("科幻"));
+
+    // 用户涂绿批准，同时改了名字。
+    let mut book = rust_xlsxwriter::Workbook::new();
+    let sheet = book.add_worksheet();
+    let green = rust_xlsxwriter::Format::new().set_background_color(0x00B050);
+    sheet
+        .write_row(0, 0, ["批准", "标签", "类别", "合并的写法", "原名"])
+        .unwrap();
+    sheet
+        .write_row(1, 0, ["☐", "幻想", "主题", "科幻小说", "科幻"])
+        .unwrap();
+    sheet.write_string_with_format(1, 0, "☐", &green).unwrap();
+    sheet
+        .write_row(2, 0, ["☐", "小说", "主题", "", "小说"])
+        .unwrap();
+    book.save(w.path("filled.xlsx")).unwrap();
+    let approved = w.ok(&["tag", "approve", "filled.xlsx"]);
+    let approved = approved["approved"].as_array().unwrap();
+    let mut names: Vec<_> = approved
+        .iter()
+        .map(|t| t["name"].as_str().unwrap())
+        .collect();
+    names.sort();
+    assert_eq!(names, ["历史", "幻想", "经济"]);
+
+    let assigned = w.ok(&["tag", "assign", "-o", "tagged.xlsx"]);
+    assert_eq!(assigned["usage"]["幻想"], 2);
+    let done = w.ok(&["plan", "run", "tagged.xlsx", "--apply"]);
+    assert_eq!(done["summary"], json!({"applied": 2}));
+    assert_eq!(w.live("2")["tags"], json!(["幻想"]));
+    assert_eq!(w.live("2")["comment"], "朋友推荐");
+    assert_eq!(
+        w.live("1")["tags"],
+        json!(["经济", "历史"]),
+        "没有新标签的书不动"
+    );
+
+    // agent 的判断优先，但只能用批准过的标签，并保留原有的。
+    std::fs::write(w.path("picks.csv"), "id,tags,unsure\n4,科幻,内容不像\n").unwrap();
+    let assigned = w.ok(&["tag", "assign", "--from", "picks.csv", "-o", "picked.xlsx"]);
+    assert_eq!(
+        (&assigned["books"], &assigned["to_check"]),
+        (&json!(1), &json!(1))
+    );
+    w.ok(&["plan", "run", "picked.xlsx", "--apply"]);
+    assert_eq!(w.live("4")["tags"], json!(["小说", "幻想"]));
+    std::fs::write(w.path("picks.csv"), "id,tags\n4,没批准\n").unwrap();
+    w.fails(
+        &["tag", "assign", "--from", "picks.csv"],
+        2,
+        "invalid_input",
+    );
 }
