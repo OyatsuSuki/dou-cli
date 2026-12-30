@@ -297,7 +297,7 @@ dou stats --table                                  # 概览：类型、状态、
 dou stats --status 看过 --by year --by creator     # 只看影视的某几项
 ```
 
-`list`、`stats` 和 `export` 用同一套筛选条件：`--kind`、`--status`、`--tag`、`--untagged`、`--query`、`--creator`、`--publisher`、`--rating`（`-` 为没有评分）、`--min-rating`、`--commented`、`--uncommented`、`--marked-before`、`--marked-after`。`list` 还可以用 `--sort` 按标记日期、评分、标题或出版时间排序。
+`list`、`stats` 和 `export` 用同一套筛选条件：`--kind`、`--status`、`--tag`、`--untagged`、`--query`、`--creator`、`--publisher`、`--rating`（`-` 为没有评分）、`--min-rating`、`--commented`、`--uncommented`、`--marked-before`、`--marked-after`。`--kind` 和 `--status` 可以用逗号写几个，例如 `--status 在看,看过`。`list` 还可以用 `--sort` 按标记日期、评分、标题或出版时间排序。
 
 `--kind` 可以写 `book`、`movie`、`tv`、`music`、`game`，或“图书”“电影”“剧集”“影视”“音乐”“游戏”，用逗号分隔几种，不写就是全部。`--creator` 是作者、导演、音乐人或开发商，`--publisher` 是出版社、唱片公司或发行商。
 

@@ -17,7 +17,7 @@ description: 用 dou 命令在豆瓣上查找图书、电影、剧集、音乐�
 
 ## 查询
 
-先 `dou sync`，再用 `dou list` 查本地数据；单独一个用 `dou show <作品>`，它直接读豆瓣。`<作品>` 可以是作品 ID、ISBN 或豆瓣链接，`set`、`delete` 同样适用。筛选：`--kind`、`--status`、`--tag`、`--untagged`、`--query`、`--marked-before`、`--marked-after`、`--creator`（作者、导演、音乐人、开发商）、`--publisher`、`--rating`（`-` 为没有评分）、`--min-rating`、`--commented`、`--uncommented`。`--sort` 可选 marked、rating、title、pubdate。
+先 `dou sync`，再用 `dou list` 查本地数据；单独一个用 `dou show <作品>`，它直接读豆瓣。`<作品>` 可以是作品 ID、ISBN 或豆瓣链接，`set`、`delete` 同样适用。筛选：`--kind`、`--status`、`--tag`、`--untagged`、`--query`、`--marked-before`、`--marked-after`、`--creator`（作者、导演、音乐人、开发商）、`--publisher`、`--rating`（`-` 为没有评分）、`--min-rating`、`--commented`、`--uncommented`。`--kind` 和 `--status` 可以用逗号写几个。`--sort` 可选 marked、rating、title、pubdate。
 
 数量、分布、排行这类问题用 `dou stats`，不要自己数。`--by` 可重复，可选 kind、status、year、month、rating、creator、actor、publisher、genre、tag、pub-year、common-tag；`distinct` 是总项数，`counts` 只列前 10 项，要全部时加 `--limit 0`。`dou list` 默认返回 50 条，`total` 大于 `returned` 时加 `--all`。
 
