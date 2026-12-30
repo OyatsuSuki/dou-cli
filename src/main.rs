@@ -1,5 +1,6 @@
 mod cli;
 mod doulists;
+mod objects;
 mod output;
 mod posts;
 mod search;
@@ -9,7 +10,6 @@ use cli::*;
 use dou_cli::apply::{Change, Effects, Engine, Report, Target};
 use dou_cli::config::{Config, DatePolicy, KEYS, WriteMode};
 use dou_cli::douban::{Douban, PAGE_SIZE};
-use dou_cli::doulist::doulist_id;
 use dou_cli::error::{Error, Result, invalid};
 use dou_cli::login::login_by_qr;
 use dou_cli::model::{
@@ -25,6 +25,8 @@ use dou_cli::store::{Filter, Store};
 use dou_cli::tagging::{self, Details, Group, Tag};
 use dou_cli::tagtable;
 use dou_cli::update::{self, Updater};
+use doulists::Edit;
+use objects::Listing;
 use output::*;
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
@@ -112,21 +114,7 @@ fn dispatch(app: &mut App, command: Command) -> Result<Output> {
         }
         Command::Search(args) => app.search(args),
         Command::Show(args) => app.show(args),
-        Command::List {
-            filter,
-            sort,
-            offset,
-            limit,
-            all,
-            details,
-        } => {
-            let page = if all {
-                (0, usize::MAX)
-            } else {
-                (offset, limit)
-            };
-            app.list(&filter, &sort, page, details)
-        }
+        Command::List(args) => app.list(&args),
         Command::Stats {
             filter,
             by,
@@ -153,12 +141,28 @@ fn dispatch(app: &mut App, command: Command) -> Result<Output> {
                 .collect();
             app.write("write_delete", changes, &write, EXACT, true)
         }
+        Command::New(NewCommand::Doulist {
+            name,
+            private,
+            write,
+        }) => app.new_doulist(name.trim(), private, &write),
+        Command::Add {
+            contents,
+            to,
+            comment,
+            write,
+        } => app.edit_doulist(&to, &contents.targets, &Edit::Add(comment), &write),
+        Command::Remove {
+            contents,
+            from,
+            write,
+        } => app.edit_doulist(&from, &contents.targets, &Edit::Remove, &write),
         Command::Export {
-            r#in: Some(doulist),
+            range,
             filter,
+            replies,
             output,
-        } => app.export_doulist(&doulist, &filter.kinds, output),
-        Command::Export { filter, output, .. } => app.export(&filter, output),
+        } => app.export(&range, &filter, replies, output),
         Command::Import {
             file,
             write,
@@ -178,7 +182,6 @@ fn dispatch(app: &mut App, command: Command) -> Result<Output> {
             out.table = Some(table);
             Ok(out)
         }
-        Command::Doulist(command) => app.doulist(command),
         Command::Tag(command) => app.tag(command),
         Command::Sync { kinds, details } => {
             let kinds = kinds.parse()?;
@@ -412,21 +415,15 @@ impl App {
     }
 
     fn show(&self, args: ShowArgs) -> Result<Output> {
-        if let Some(id) = args.targets.iter().find_map(|t| doulist_id(t)) {
-            let id = id.to_string();
-            return self.show_doulist(&id, args);
-        }
-        let links: Vec<_> = args.targets.iter().map(|t| PostLink::parse(t)).collect();
-        if links.iter().any(Option::is_some) {
-            let Some(links) = links.into_iter().collect() else {
-                return invalid("作品和文章要分开查看");
-            };
-            return self.show_posts(links, args);
+        if args.targets.iter().any(|t| PostLink::parse(t).is_some()) {
+            if args.raw {
+                return invalid("--raw 只用于作品");
+            }
+            let dir = args.output.as_deref();
+            return self.read_posts(&args.targets, args.replies, dir, args.force);
         }
         if args.replies || args.output.is_some() {
-            return invalid(
-                "--replies 和 -o 只用于文章，请写小组帖子、日记、评论、广播或豆列的链接",
-            );
+            return invalid("--replies 和 -o 只用于文章，请写小组帖子、日记、评论或广播的链接");
         }
         match &args.targets[..] {
             [target] => self.show_work(target, args.raw),
@@ -491,28 +488,46 @@ impl App {
         Ok(out)
     }
 
-    fn list(
-        &self,
-        filter: &FilterArgs,
-        sort: &str,
-        (offset, limit): (usize, usize),
-        with_details: bool,
-    ) -> Result<Output> {
+    fn list(&self, args: &ListArgs) -> Result<Output> {
+        let listing = self.listing(&self.douban()?, &args.range)?;
+        let is_records = matches!(listing, Listing::Records);
+        if !is_records && (args.filter.is_for_records() || args.details) {
+            return invalid("状态、标签、评分等筛选条件和 --details 只用于记录");
+        }
+        let has_kinds = !args.filter.kinds.kind.is_empty();
+        match listing {
+            Listing::Records => self.list_records(args),
+            Listing::Posts(range, kinds) => {
+                no_kinds(has_kinds)?;
+                self.list_posts(&range, &kinds, args)
+            }
+            _ if args.sort.is_some() => invalid("--sort 只用于记录和文章"),
+            Listing::Tags => self.list_tags(&args.filter.kinds.parse()?),
+            Listing::Items(id) => self.list_items(&id, args),
+            Listing::Doulists(person) => {
+                no_kinds(has_kinds)?;
+                self.list_doulists(&person, args)
+            }
+        }
+    }
+
+    fn list_records(&self, args: &ListArgs) -> Result<Output> {
+        let filter = &args.filter;
         let mut records = self.select(filter)?;
         // 本地库读出来就是按标记日期排的。
-        match sort {
-            "rating" => records.sort_by_key(|r| std::cmp::Reverse(r.state.rating)),
-            "title" => records.sort_by(|a, b| a.title.cmp(&b.title)),
-            "pubdate" => records.sort_by_key(|r| std::cmp::Reverse(pub_order(&r.pubdate))),
-            _ => {}
+        match args.sort.as_deref() {
+            None | Some("marked") => {}
+            Some("rating") => records.sort_by_key(|r| std::cmp::Reverse(r.state.rating)),
+            Some("title") => records.sort_by(|a, b| a.title.cmp(&b.title)),
+            Some("pubdate") => records.sort_by_key(|r| std::cmp::Reverse(pub_order(&r.pubdate))),
+            Some(_) => return invalid("记录的 --sort 应为 marked、rating、title 或 pubdate"),
         }
-        let total = records.len();
-        let shown: Vec<Record> = records.into_iter().skip(offset).take(limit).collect();
+        let shown = args.page(&records);
         let store = self.store()?;
         let mut rows = json!(shown);
-        if with_details {
+        if args.details {
             let (tags, details) = (store.tags()?, store.details()?);
-            for (row, record) in rows.as_array_mut().into_iter().flatten().zip(&shown) {
+            for (row, record) in rows.as_array_mut().into_iter().flatten().zip(shown) {
                 let known = details.get(&record.id);
                 let suggested =
                     tagging::suggest(&tags, record, &known.cloned().unwrap_or_default());
@@ -525,18 +540,49 @@ impl App {
             last_sync.insert(section, store.last_sync(section)?);
         }
         let mut out: Output = json!({
-            "total": total,
+            "total": records.len(),
             "returned": shown.len(),
             "last_sync": last_sync,
             "records": rows,
         })
         .into();
-        out.table = Some(record_table(&shown));
+        out.table = Some(record_table(shown));
         out.notices.extend(self.unsynced_notice(&store, filter)?);
         Ok(out)
     }
 
-    fn export(&self, filter: &FilterArgs, output: OutputArgs) -> Result<Output> {
+    fn export(
+        &self,
+        range: &RangeArgs,
+        filter: &FilterArgs,
+        replies: bool,
+        output: OutputArgs,
+    ) -> Result<Output> {
+        let douban = self.douban()?;
+        let listing = self.listing(&douban, range)?;
+        if !matches!(listing, Listing::Records) && filter.is_for_records() {
+            return invalid("状态、标签、评分等筛选条件只用于记录");
+        }
+        match listing {
+            Listing::Records if replies => invalid("--replies 只用于文章"),
+            Listing::Records => self.export_records(filter, output),
+            Listing::Items(id) => self.export_items(&id, &filter.kinds, replies, output),
+            Listing::Posts(range, kinds) => {
+                no_kinds(!filter.kinds.kind.is_empty())?;
+                let mut notices = Vec::new();
+                let posts = self.posts_in(&douban, &range, &kinds, "", &mut notices)?;
+                let mut out = self.export_posts(&posts, replies, output)?;
+                out.notices.extend(notices);
+                Ok(out)
+            }
+            Listing::Tags => invalid("导出标签表请用 dou tag export"),
+            Listing::Doulists(_) => {
+                invalid("一次只能导出一个豆列里的东西，请用 dou export --of <豆列>")
+            }
+        }
+    }
+
+    fn export_records(&self, filter: &FilterArgs, output: OutputArgs) -> Result<Output> {
         let records = self.select(filter)?;
         let is_backup =
             (output.output.as_ref()).is_some_and(|f| f.extension() == Some("json".as_ref()));
@@ -787,7 +833,6 @@ impl App {
 
     fn tag(&self, command: TagCommand) -> Result<Output> {
         match command {
-            TagCommand::List { kinds } => self.list_tags(&kinds.parse()?),
             TagCommand::Export {
                 from,
                 kinds,
@@ -1118,6 +1163,14 @@ impl App {
             }
         }
     }
+}
+
+/// 这一种列表已经限定了类型。
+fn no_kinds(has_kinds: bool) -> Result<()> {
+    if has_kinds {
+        return invalid("--kind 只用于记录、标签和豆列里的条目");
+    }
+    Ok(())
 }
 
 /// 出版时间写法不一（2023-2、2023-10、2001年1月1日），取出数字才能比较先后。

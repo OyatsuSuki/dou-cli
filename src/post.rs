@@ -243,14 +243,6 @@ pub struct Query {
 }
 
 impl Query {
-    /// 不找特定的词，列出范围内的全部内容。
-    pub fn everything() -> Self {
-        Query {
-            text: String::new(),
-            terms: Vec::new(),
-        }
-    }
-
     /// 空格隔开的每个词都要出现；引号里的内容即使有空格也要原样出现。
     pub fn parse(text: &str) -> Result<Self> {
         let mut terms = Vec::new();
@@ -333,8 +325,6 @@ fn normalize(text: &str) -> String {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Match {
-    /// 没有指定要找的词。
-    Listed,
     Title,
     Text,
     /// 标题和摘要里没有全部的词，还没有读过正文。
@@ -344,7 +334,6 @@ pub enum Match {
 impl Match {
     pub fn label(self) -> &'static str {
         match self {
-            Match::Listed => "",
             Match::Title => "标题",
             Match::Text => "正文",
             Match::Unchecked => "未核对",
@@ -365,11 +354,9 @@ pub struct Found {
 }
 
 impl Found {
-    fn new(post: Post, query: &Query) -> Self {
+    pub fn new(post: Post, query: &Query) -> Self {
         let all = format!("{}\n{}", post.title, post.excerpt);
-        let matched = if query.terms.is_empty() {
-            Match::Listed
-        } else if query.all_in(&post.title) {
+        let matched = if query.all_in(&post.title) {
             Match::Title
         } else if query.all_in(&all) {
             Match::Text
@@ -405,8 +392,8 @@ pub enum Sort {
     Likes,
 }
 
-/// 合并几个入口的结果，去掉重复的，并标出要找的词出现在哪里。
-pub fn merge(posts: Vec<Post>, query: &Query) -> Vec<Found> {
+/// 合并几个入口的结果，去掉重复的。
+pub fn merge(posts: Vec<Post>) -> Vec<Post> {
     let mut unique: Vec<Post> = Vec::new();
     for post in posts {
         let same = |p: &&mut Post| p.kind == post.kind && p.id == post.id;
@@ -415,8 +402,7 @@ pub fn merge(posts: Vec<Post>, query: &Query) -> Vec<Found> {
             None => unique.push(post),
         }
     }
-    let found = unique.into_iter().map(|p| Found::new(p, query));
-    found.collect()
+    unique
 }
 
 /// 核对上的总在前面；没核对上的按沾边的程度和豆瓣给出的次序排。没有指定词时保持原来的次序。
@@ -427,7 +413,7 @@ pub fn rank(found: &mut [Found], sort: Sort) {
         Sort::Match => found.sort_by_key(|f| {
             let popularity = match f.matched {
                 Match::Title | Match::Text => likes(f),
-                Match::Listed | Match::Unchecked => 0,
+                Match::Unchecked => 0,
             };
             (f.matched, Reverse(f.words), Reverse(popularity))
         }),
@@ -580,17 +566,16 @@ mod tests {
     #[test]
     fn exact_matches_come_before_loose_ones() {
         let query = Query::parse("精神现象学 译本").unwrap();
-        let mut found = merge(
-            vec![
-                post("1", "精神现象学杂谈", "没有提到另一个词", 900),
-                post("2", "随便写写", "关于《精神现象学》的几个译本", 3),
-                post("3", "精神现象学译本比较", "", 1),
-                post("4", "精神现象学 译本", "", 8),
-                post("5", "毫不相干", "", 999),
-                post("3", "精神现象学译本比较", "补上的摘要", 2),
-            ],
-            &query,
-        );
+        let posts = vec![
+            post("1", "精神现象学杂谈", "没有提到另一个词", 900),
+            post("2", "随便写写", "关于《精神现象学》的几个译本", 3),
+            post("3", "精神现象学译本比较", "", 1),
+            post("4", "精神现象学 译本", "", 8),
+            post("5", "毫不相干", "", 999),
+            post("3", "精神现象学译本比较", "补上的摘要", 2),
+        ];
+        let posts = merge(posts).into_iter();
+        let mut found: Vec<_> = posts.map(|p| Found::new(p, &query)).collect();
         rank(&mut found, Sort::Match);
         let order: Vec<_> = found
             .iter()
@@ -635,7 +620,7 @@ mod tests {
         let both = Query::parse("目标 要点").unwrap();
         let text = format!("目标{}要点和目标", "远".repeat(200));
         assert!(both.passage(&text).ends_with("远要点和目标"));
-        let mut found = merge(vec![post("1", "标题", "摘要", 0)], &query).remove(0);
+        let mut found = Found::new(post("1", "标题", "摘要", 0), &query);
         let article = |text: &str| Article {
             post: post("1", "没有截短的标题", "", 0),
             text: text.into(),

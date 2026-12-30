@@ -1,14 +1,15 @@
 //! 查看、导出和修改豆列。
 
-use crate::cli::{DoulistCommand, KindArgs, OutputArgs, ShowArgs, WriteArgs};
+use crate::App;
+use crate::cli::{KindArgs, ListArgs, OutputArgs, WriteArgs};
+use crate::objects::Person;
 use crate::output::{Output, describe_state, new_table, outcome_label, work_url};
 use crate::posts::named;
-use crate::{App, of_kinds};
 use dou_cli::apply::Outcome;
 use dou_cli::douban::Douban;
 use dou_cli::doulist::{Content, Doulist, Item, ItemKey, doulist_id};
 use dou_cli::error::{Error, Result, invalid};
-use dou_cli::model::{Record, WorkKind, section_label};
+use dou_cli::model::{Record, Work, WorkKind, section_label};
 use dou_cli::plan::{self, Cells};
 use dou_cli::post::PostLink;
 use serde::Serialize;
@@ -19,7 +20,7 @@ use std::collections::BTreeMap;
 const MAX_NAME: usize = 40;
 
 /// 对一个条目的改动。
-enum Edit {
+pub enum Edit {
     /// 附言为 `None` 时，已有的附言不变。
     Add(Option<String>),
     Remove,
@@ -40,32 +41,14 @@ struct Row {
 }
 
 impl App {
-    pub fn doulist(&self, command: DoulistCommand) -> Result<Output> {
-        match command {
-            DoulistCommand::List => self.list_doulists(),
-            DoulistCommand::New {
-                name,
-                private,
-                write,
-            } => self.new_doulist(name.trim(), private, &write),
-            DoulistCommand::Add {
-                items,
-                comment,
-                write,
-            } => self.edit_doulist(&items.doulist, &items.targets, &Edit::Add(comment), &write),
-            DoulistCommand::Remove { items, write } => {
-                self.edit_doulist(&items.doulist, &items.targets, &Edit::Remove, &write)
-            }
-        }
-    }
-
-    fn list_doulists(&self) -> Result<Output> {
-        let doulists = self.douban()?.my_doulists()?;
+    pub fn list_doulists(&self, person: &Person, args: &ListArgs) -> Result<Output> {
+        let doulists = self.douban()?.doulists(&person.author.id)?;
         let mut table = new_table(&["ID", "名字", "来源", "条目", "更新时间"]);
-        for d in &doulists {
+        let page = args.page(&doulists);
+        for d in page {
             let source = match (d.own, d.private) {
-                (true, true) => "自己的，仅自己可见",
-                (true, false) => "自己的",
+                (true, true) => "创建的，仅自己可见",
+                (true, false) => "创建的",
                 (false, _) => "关注的",
             };
             table.add_row([
@@ -76,18 +59,21 @@ impl App {
                 &d.updated_at,
             ]);
         }
-        let mut out: Output = json!({"total": doulists.len(), "doulists": doulists}).into();
+        let mut out: Output =
+            json!({"total": doulists.len(), "returned": page.len(), "doulists": page}).into();
         out.table = Some(table);
         Ok(out)
     }
 
-    fn new_doulist(&self, name: &str, private: bool, write: &WriteArgs) -> Result<Output> {
+    pub fn new_doulist(&self, name: &str, private: bool, write: &WriteArgs) -> Result<Output> {
         if name.is_empty() || name.chars().count() > MAX_NAME {
             return invalid(format!("豆列的名字应为 1 到 {MAX_NAME} 个字"));
         }
         let (apply, mut notices) = self.may_write("write_single", write)?;
         let douban = self.douban()?;
-        if let Some(same) = (douban.my_doulists()?.iter()).find(|d| d.own && d.name == name) {
+        if let Some(same) =
+            (douban.doulists(&self.session()?.user_id)?.iter()).find(|d| d.own && d.name == name)
+        {
             notices.push(format!("你已经有一个同名的豆列：{}", same.url));
         }
         let mut data = json!({"applied": apply, "name": name, "private": private});
@@ -106,7 +92,7 @@ impl App {
         Ok(out)
     }
 
-    fn edit_doulist(
+    pub fn edit_doulist(
         &self,
         doulist: &str,
         targets: &[String],
@@ -120,7 +106,7 @@ impl App {
         };
         let (apply, notices) = self.may_write(setting, write)?;
         let douban = self.douban()?;
-        let (id, _) = find_doulist(&douban, doulist)?;
+        let id = self.find_doulist(&douban, doulist)?;
         let before = douban.doulist(&id)?;
         if !before.own {
             return invalid(format!("豆列“{}”不是你创建的，不能修改", before.name));
@@ -239,34 +225,21 @@ impl App {
         })
     }
 
-    pub fn show_doulist(&self, id: &str, args: ShowArgs) -> Result<Output> {
-        if args.targets.len() > 1 {
-            return invalid("一次只能查看一个豆列");
-        }
-        if args.raw {
-            return invalid("--raw 只用于作品");
-        }
-        if args.replies && args.output.is_none() {
-            return invalid("查看豆列时，--replies 要与 -o 一起使用");
-        }
+    pub fn list_items(&self, id: &str, args: &ListArgs) -> Result<Output> {
+        let (works, posts) = KindArgs::split(&args.filter.kinds.kind)?;
         let contents = self.douban()?.doulist(id)?;
-        if args.output.is_some() {
-            let posts = contents.items.iter().filter_map(|i| match &i.content {
-                Content::Post(post) => Some(post.url.clone()),
-                _ => None,
-            });
-            let targets: Vec<String> = posts.collect();
-            if targets.is_empty() {
-                return invalid("这个豆列里没有文章。要导出作品，请用 dou export --in <豆列>");
-            }
-            let links = targets.iter().filter_map(|t| PostLink::parse(t)).collect();
-            return self.show_posts(links, ShowArgs { targets, ..args });
-        }
-
         let marked = self.marked()?;
         let mut table = new_table(&["类型", "标题", "作者", "我的记录", "附言", "加入时间"]);
         let mut items: Vec<Value> = Vec::new();
-        for item in &contents.items {
+        let wanted: Vec<&Item> = (contents.items.iter())
+            .filter(|item| match &item.content {
+                _ if works.is_empty() && posts.is_empty() => true,
+                Content::Work(work) => works.iter().any(|k| may_be(*k, work, marked.get(&work.id))),
+                Content::Post(post) => posts.contains(&post.kind),
+                Content::Other { .. } => false,
+            })
+            .collect();
+        for item in args.page(&wanted) {
             let (label, author, record, mut value) = match &item.content {
                 Content::Work(work) => {
                     let record = marked.get(&work.id);
@@ -309,7 +282,8 @@ impl App {
         }
         let mut out: Output = json!({
             "doulist": {"id": id, "name": contents.name, "private": contents.private},
-            "total": items.len(),
+            "total": wanted.len(),
+            "returned": items.len(),
             "items": items,
         })
         .into();
@@ -318,54 +292,88 @@ impl App {
         Ok(out)
     }
 
-    /// 把豆列里的作品做成修改清单，标记过的带上现状。
-    pub fn export_doulist(
+    /// 把豆列里的作品做成修改清单，标记过的带上现状；`--kind` 是文章时则保存文章。
+    pub fn export_items(
         &self,
-        doulist: &str,
+        id: &str,
         kinds: &KindArgs,
+        replies: bool,
         output: OutputArgs,
     ) -> Result<Output> {
-        let kinds = kinds.parse()?;
+        let (kinds, posts) = KindArgs::split(&kinds.kind)?;
+        if !posts.is_empty() && !kinds.is_empty() {
+            return invalid("作品和文章要分开导出，--kind 不能混写");
+        }
         let douban = self.douban()?;
-        let (id, _) = find_doulist(&douban, doulist)?;
-        let contents = douban.doulist(&id)?;
-        let marked = self.marked()?;
-        let mut rows: Vec<Cells> = Vec::new();
-        let mut new = 0;
-        for item in contents.items {
-            let Content::Work(mut work) = item.content else {
-                continue;
-            };
-            if let Some(record) = marked.get(&work.id) {
-                if !of_kinds(vec![record.clone()], &kinds).is_empty() {
-                    rows.push(plan::record_cells(record));
+        let contents = douban.doulist(id)?;
+        let mut out = if posts.is_empty() {
+            if replies {
+                return invalid("--replies 只用于文章");
+            }
+            let marked = self.marked()?;
+            let mut rows: Vec<Cells> = Vec::new();
+            let mut new = 0;
+            for item in contents.items {
+                let Content::Work(mut work) = item.content else {
+                    continue;
+                };
+                let record = marked.get(&work.id);
+                if !kinds.is_empty() && !kinds.iter().any(|k| may_be(*k, &work, record)) {
+                    continue;
                 }
-                continue;
+                if let Some(record) = record {
+                    rows.push(plan::record_cells(record));
+                    continue;
+                }
+                // 豆列里分不出电影和剧集，而两者能用的状态不同。
+                if work.kind == WorkKind::Movie {
+                    eprintln!("查类型：{}", work.title);
+                    work.kind = douban.kind_of(&work.id)?;
+                }
+                if kinds.is_empty() || kinds.contains(&work.kind) {
+                    new += 1;
+                    rows.push(plan::work_cells(&work));
+                }
             }
-            let section = work.kind.section();
-            if !kinds.is_empty() && kinds.iter().all(|k| k.section() != section) {
-                continue;
+            if rows.is_empty() {
+                return invalid(format!(
+                    "豆列“{}”里没有符合条件的作品。要导出文章，请加 --kind 社区 和 -o",
+                    contents.name
+                ));
             }
-            // 豆列里分不出电影和剧集，而两者能用的状态不同。
-            if work.kind == WorkKind::Movie {
-                eprintln!("查类型：{}", work.title);
-                work.kind = douban.kind_of(&work.id)?;
-            }
-            if kinds.is_empty() || kinds.contains(&work.kind) {
-                new += 1;
-                rows.push(plan::work_cells(&work));
-            }
-        }
-        if rows.is_empty() {
-            return invalid(format!("豆列“{}”里没有符合条件的作品", contents.name));
-        }
-        let file = self.save_plan(output, "doulist", &rows)?;
-        let mut out: Output = json!({
-            "file": file, "works": rows.len(), "unmarked": new,
-        })
-        .into();
+            let file = self.save_plan(output, "doulist", &rows)?;
+            json!({"file": file, "works": rows.len(), "unmarked": new}).into()
+        } else {
+            let wanted = contents.items.into_iter().filter_map(|i| match i.content {
+                Content::Post(post) if posts.contains(&post.kind) => Some(post),
+                _ => None,
+            });
+            self.export_posts(&wanted.collect::<Vec<_>>(), replies, output)?
+        };
         out.notices.extend(unavailable_notice(contents.unavailable));
         Ok(out)
+    }
+
+    /// 按链接、ID 或名字找到用户的一个豆列。
+    fn find_doulist(&self, douban: &Douban, target: &str) -> Result<String> {
+        let is_id = target.bytes().all(|b| b.is_ascii_digit());
+        if let Some(id) = doulist_id(target).or(is_id.then_some(target)) {
+            return Ok(id.into());
+        }
+        let mut doulists = douban.doulists(&self.session()?.user_id)?;
+        doulists.retain(|d| d.own);
+        match &named(&doulists, |d: &Doulist| &d.name, target)[..] {
+            [one] => Ok(one.id.clone()),
+            [] => invalid(format!(
+                "你创建的豆列里没有“{target}”，可以用 dou list 豆列 查看"
+            )),
+            several => {
+                let list: Vec<_> = (several.iter())
+                    .map(|d| format!("{}（{}）", d.name, d.id))
+                    .collect();
+                invalid(format!("“{target}”对应几个豆列：{}", list.join("、")))
+            }
+        }
     }
 
     fn marked(&self) -> Result<BTreeMap<String, Record>> {
@@ -400,24 +408,11 @@ fn verify(rows: &mut [Row], after: Result<Vec<Item>>) {
     }
 }
 
-/// 按链接、ID 或名字找到一个豆列，返回 ID 和名字；直接写 ID 时名字就是 ID。
-pub fn find_doulist(douban: &Douban, target: &str) -> Result<(String, String)> {
-    let is_id = target.len() >= 5 && target.bytes().all(|b| b.is_ascii_digit());
-    if let Some(id) = doulist_id(target).or(is_id.then_some(target)) {
-        return Ok((id.into(), id.into()));
-    }
-    let doulists = douban.my_doulists()?;
-    match &named(&doulists, |d: &Doulist| &d.name, target)[..] {
-        [one] => Ok((one.id.clone(), one.name.clone())),
-        [] => invalid(format!(
-            "你创建和关注的豆列里没有“{target}”，可以用 dou doulist list 查看，或者写豆列链接"
-        )),
-        several => {
-            let list: Vec<_> = (several.iter())
-                .map(|d| format!("{}（{}）", d.name, d.id))
-                .collect();
-            invalid(format!("“{target}”对应几个豆列：{}", list.join("、")))
-        }
+/// 豆列里分不出电影和剧集，没有标记过的两者都算。
+fn may_be(kind: WorkKind, work: &Work, record: Option<&Record>) -> bool {
+    match record {
+        Some(record) => record.kind == kind,
+        None => work.kind.section() == kind.section(),
     }
 }
 

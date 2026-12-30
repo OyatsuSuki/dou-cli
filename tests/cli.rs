@@ -1177,7 +1177,7 @@ fn sync_keeps_everything_and_reports_the_tag_library() {
         (&first["creators"], &first["publishers"]),
         (&json!(["某作者"]), &json!(["某出版社"]))
     );
-    let tags = w.ok(&["tag", "list"]);
+    let tags = w.ok(&["list", "标签"]);
     assert_eq!(tags["tags"].as_array().unwrap().len(), 3);
     assert_eq!(tags["untagged_records"], 2);
 
@@ -1356,12 +1356,12 @@ fn updates_install_themselves_and_are_announced_once() {
     // 新程序只是个替身，用原程序看提示。
     std::thread::sleep(std::time::Duration::from_millis(300));
     std::fs::remove_file(w.path(COPY)).unwrap();
-    let (_, first) = w.run(&["tag", "list"]);
+    let (_, first) = w.run(&["list", "标签"]);
     assert!(
         first["notices"][0].as_str().unwrap().contains("99.0.0"),
         "{first}"
     );
-    let (_, second) = w.run(&["tag", "list"]);
+    let (_, second) = w.run(&["list", "标签"]);
     assert_eq!(second["notices"], json!([]));
 }
 
@@ -2133,6 +2133,8 @@ fn kinds_never_synced_are_pointed_out_once() {
     assert!(!notices(&["list", "--kind", "book"]).contains("还没有同步过"));
 }
 
+const OTHER_GROUP: &str = "https://www.douban.com/group/98/";
+
 fn world_with_articles() -> World {
     let w = World::new();
     let user = json!({"type": "user", "id": "77", "name": "某人"});
@@ -2252,25 +2254,30 @@ fn articles_from_every_source_are_merged_and_verified() {
 fn articles_are_searched_within_a_group_person_or_work() {
     let w = world_with_articles();
     // 小组可以写名字、ID 或链接。
-    for group in ["写作", "99", "https://www.douban.com/group/99/?ref=x"] {
-        let found = w.ok(&["search", "译本", "--group", group]);
+    for group in ["写作", "https://www.douban.com/group/99/?ref=x"] {
+        let found = w.ok(&["search", "译本", "--of", group]);
         assert_eq!(matches(&found), [("10", "title")], "{group}");
     }
     let link = "https://www.douban.com/people/someone/";
-    let found = w.ok(&["search", "译本", "--by", link]);
+    let found = w.ok(&["search", "译本", "--of", link]);
     assert_eq!(matches(&found), [("20", "title"), ("40", "title")]);
-    let found = w.ok(&["search", "译", "--by", link, "--group", "98"]);
+    let found = w.ok(&["search", "译", "--of", link, "--of", OTHER_GROUP]);
     assert_eq!(found["total"], 0);
-    let found = w.ok(&["search", "译本", "--about", "4"]);
+    let found = w.ok(&["search", "译", "--of", link, "--of", "写作"]);
+    assert_eq!(matches(&found), [("10", "title")]);
+    let found = w.ok(&["search", "译", "--of", "写作", "--of", OTHER_GROUP]);
+    assert_eq!(matches(&found), [("10", "title"), ("11", "title")]);
+    let found = w.ok(&["search", "译本", "--of", "4"]);
     assert_eq!(matches(&found), [("30", "text")]);
     assert_eq!(found["posts"][0]["about"], "活着");
 
     for args in [
-        &["search", "译本", "--by", link, "--kind", "帖子"][..],
-        &["search", "译本", "--group", "没加入的组"],
-        &["search", "译本", "--group", "99", "--kind", "日记"],
+        &["search", "译本", "--of", link, "--kind", "帖子"][..],
+        &["search", "译本", "--of", "没加入的组"],
+        &["search", "译本", "--of", "写作", "--of", "4"],
+        &["search", "译本", "--of", "写作", "--kind", "日记"],
         &["search", "译本", "--kind", "图书,日记"],
-        &["search", "译本", "--kind", "图书", "--by", link],
+        &["search", "译本", "--kind", "图书", "--of", link],
         &["search", "译本", "--full"],
         &["search", "译本", "-o", "a.xlsx"],
         &["search", "译本", "--kind", "社区", "-o", "a.txt"],
@@ -2397,31 +2404,78 @@ fn collected_articles_are_searched_and_listed() {
     // 几个豆列都收了的，只列一次。
     assert_eq!(found["posts"][0]["doulists"], json!(["待读", "康德资料"]));
 
-    for list in ["待读", "50001", "https://www.douban.com/doulist/50001/"] {
-        let found = w.ok(&["search", "译本", "--in", list]);
+    for list in ["待读", "https://www.douban.com/doulist/50001/"] {
+        let found = w.ok(&["search", "译本", "--of", list]);
         assert_eq!(
             matches(&found),
             [("20", "title"), ("10", "title")],
             "{list}"
         );
     }
-    // 不写词就全部列出。
-    let all = w.ok(&["search", "--in", "豆列", "--kind", "帖子"]);
-    assert_eq!(matches(&all), [("10", "listed")]);
-    let replied = w.ok(&["search", "--in", "回复过"]);
-    assert_eq!(matches(&replied), [("11", "listed")]);
-    // 页面上只有最后回复的时间，不能当成发表时间。
-    assert_eq!(replied["posts"][0]["created_at"], "");
     let liked = w.ok(&["search", "译本", "--in", "喜欢过", "--full"]);
     assert_eq!(matches(&liked), [("10", "title"), ("11", "text")]);
-    let mine = w.ok(&["search", "--by", "我", "--kind", "帖子"]);
-    assert_eq!(matches(&mine), [("10", "listed")]);
+    // 名字重复时要说清是哪一个。
+    let several = w.fails(&["search", "译", "--of", "康德"], 2, "invalid_input");
+    assert!(
+        several.contains("康德资料") && several.contains("别人的康德"),
+        "{several}"
+    );
+    for args in [
+        &["search", "康德", "--of", "没有的豆列"][..],
+        &["search", "康德", "--in", "豆列", "--kind", "图书"],
+        &["search", "康德", "--in", "豆列", "--of", "待读"],
+        &["search", "康德", "--in", "喜欢过", "--of", SOMEONE],
+        &["search", "康德", "--in", "喜欢过", "--kind", "日记"],
+    ] {
+        w.fails(args, 2, "invalid_input");
+    }
+}
+
+const SOMEONE: &str = "https://www.douban.com/people/someone/";
+
+#[test]
+fn what_an_object_holds_is_listed_and_exported_the_same_way() {
+    let w = world_with_doulists();
+    let replied = w.ok(&["list", "回复过"]);
+    assert_eq!(ids_in(&replied["posts"]), ["11"]);
+    // 页面上只有最后回复的时间，不能当成发表时间。
+    assert_eq!(replied["posts"][0]["created_at"], "");
+    let mine = w.ok(&["list", "帖子"]);
+    assert_eq!(ids_in(&mine["posts"]), ["10"]);
     assert_eq!(mine["posts"][0]["author"]["name"], "测试");
+    let same = w.ok(&["list", "topics", "--of", "我"]);
+    assert_eq!(same, mine);
+
+    let notes = w.ok(&["list", "日记", "--of", SOMEONE, "--limit", "1"]);
+    assert_eq!(
+        (&notes["total"], &notes["returned"]),
+        (&json!(2), &json!(1))
+    );
+    let notes = w.ok(&["list", "日记", "--of", SOMEONE, "--sort", "time"]);
+    assert_eq!(ids_in(&notes["posts"]), ["20", "21"]);
+    let (_, all) = w.run(&["list", "社区", "--of", SOMEONE]);
+    assert_eq!(ids_in(&all["data"]["posts"]), ["20", "21", "40"]);
+    assert!(all["notices"].to_string().contains("没有包括帖子"), "{all}");
+    let reviews = w.ok(&["list", "--of", "4"]);
+    assert_eq!(ids_in(&reviews["posts"]), ["30"]);
+
+    let saved = w.ok(&["export", "日记", "--of", SOMEONE, "-o", "日记"]);
+    assert_eq!(saved["posts"].as_array().unwrap().len(), 2);
+    assert_eq!(std::fs::read_dir(w.path("日记")).unwrap().count(), 2);
+    w.ok(&["export", "喜欢过", "-o", "喜欢过.csv"]);
+    let table = std::fs::read_to_string(w.path("喜欢过.csv")).unwrap();
+    assert_eq!(table.lines().count(), 3, "{table}");
 
     for args in [
-        &["search", "--in", "没有的豆列"][..],
-        &["search", "--in", "康德"],
-        &["search", "康德", "--in", "豆列", "--kind", "图书"],
+        &["list", "喜欢过", "--of", SOMEONE][..],
+        &["list", "标签", "--of", SOMEONE],
+        &["list", "帖子", "--of", SOMEONE],
+        &["list", "豆列", "--of", "4"],
+        &["list", "日记", "--status", "读过"],
+        &["list", "日记", "--sort", "rating"],
+        &["list", "--sort", "likes"],
+        &["export", "日记", "--of", SOMEONE],
+        &["export", "豆列"],
     ] {
         w.fails(args, 2, "invalid_input");
     }
@@ -2431,7 +2485,7 @@ fn collected_articles_are_searched_and_listed() {
 fn a_doulist_is_shown_saved_and_turned_into_a_plan() {
     let w = world_with_doulists();
     let link = "https://www.douban.com/doulist/50001/";
-    let (_, body) = w.run(&["show", link]);
+    let (_, body) = w.run(&["list", "--of", link]);
     let (data, notices) = (&body["data"], body["notices"].to_string());
     assert_eq!(data["doulist"]["name"], "待读");
     assert_eq!(ids_in(&data["items"]), ["9", "20", "4", "10"]);
@@ -2440,12 +2494,18 @@ fn a_doulist_is_shown_saved_and_turned_into_a_plan() {
     assert_eq!(data["items"][2]["record"]["status"], "done");
     assert!(notices.contains("1 条"), "{notices}");
 
-    let saved = w.ok(&["show", link, "-o", "文章"]);
+    let books = w.ok(&["list", "--of", "待读", "--kind", "图书", "--limit", "1"]);
+    assert_eq!(
+        (&books["total"], ids_in(&books["items"])),
+        (&json!(2), vec!["9"])
+    );
+
+    let saved = w.ok(&["export", "--of", link, "--kind", "社区", "-o", "文章"]);
     let count = saved["posts"].as_array().unwrap().len();
     let files = std::fs::read_dir(w.path("文章")).unwrap().count();
     assert_eq!((count, files), (2, 2));
 
-    let plan = w.ok(&["export", "--in", "待读", "-o", "plan.csv"]);
+    let plan = w.ok(&["export", "--of", "待读", "-o", "plan.csv"]);
     assert_eq!((&plan["works"], &plan["unmarked"]), (&json!(2), &json!(1)));
     let text = std::fs::read_to_string(w.path("plan.csv")).unwrap();
     let text = fill_status(&text, &["9"]);
@@ -2453,9 +2513,9 @@ fn a_doulist_is_shown_saved_and_turned_into_a_plan() {
     w.ok(&["import", "plan.csv", "--apply"]);
     assert_eq!(w.live("9")["status"], "done");
     assert_eq!(w.live("4")["comment"], "好");
-    w.fails(&["export", "--in", "康德资料"], 2, "invalid_input");
+    w.fails(&["export", "--of", "康德资料"], 2, "invalid_input");
     w.fails(
-        &["show", "https://www.douban.com/doulist/1/"],
+        &["list", "--of", "https://www.douban.com/doulist/1/"],
         2,
         "invalid_input",
     );
@@ -2464,7 +2524,7 @@ fn a_doulist_is_shown_saved_and_turned_into_a_plan() {
 #[test]
 fn own_doulists_are_changed_only_with_consent() {
     let w = world_with_doulists();
-    let lists = w.ok(&["doulist", "list"]);
+    let lists = w.ok(&["list", "豆列"]);
     assert_eq!(ids_in(&lists["doulists"]), ["50001", "50002", "50003"]);
     let items = |id: &str| {
         let site = w.site.lock().unwrap();
@@ -2481,7 +2541,7 @@ fn own_doulists_are_changed_only_with_consent() {
 
     let review = "https://book.douban.com/review/30/";
     let note = "https://www.douban.com/note/20/";
-    let add = ["doulist", "add", "康德资料", "9", review, note];
+    let add = ["add", "9", review, note, "--to", "康德资料"];
     assert_eq!(
         outcomes(&w.ok(&add)),
         ["planned", "planned", "unchanged"],
@@ -2496,21 +2556,13 @@ fn own_doulists_are_changed_only_with_consent() {
     );
 
     // 已经在里面的只改附言；不写附言就不动它。
-    let comment = [
-        "doulist",
-        "add",
-        "50002",
-        "9",
-        "--comment",
-        "要读",
-        "--apply",
-    ];
+    let comment = ["add", "9", "--to", "50002", "--comment", "要读", "--apply"];
     assert_eq!(outcomes(&w.ok(&comment)), ["applied"]);
-    let again = w.ok(&["doulist", "add", "50002", "9", "--apply"]);
+    let again = w.ok(&["add", "9", "--to", "50002", "--apply"]);
     assert_eq!(outcomes(&again), ["unchanged"]);
     assert_eq!(items("50002")[1], entry("9", "要读"));
 
-    let remove = ["doulist", "remove", "50002", "9", "1"];
+    let remove = ["remove", "9", "1", "--from", "50002"];
     let preview = w.ok(&remove);
     assert_eq!(outcomes(&preview), ["planned", "unchanged"]);
     assert_eq!(preview["rows"][0]["comment_before"], "要读");
@@ -2519,28 +2571,24 @@ fn own_doulists_are_changed_only_with_consent() {
 
     // 写入已生效但回应丢了，读回来就知道成功了。
     w.site.lock().unwrap().drop_replies = vec![Fault::SilentWrite];
-    let lost = w.ok(&["doulist", "add", "50002", "4", "--apply"]);
+    let lost = w.ok(&["add", "4", "--to", "50002", "--apply"]);
     assert_eq!(outcomes(&lost), ["applied"]);
 
-    w.ok(&["doulist", "new", "新的", "--private"]);
+    w.ok(&["new", "豆列", "新的", "--private"]);
     assert_eq!(w.site.lock().unwrap().doulists.len(), 3);
-    let new = w.ok(&["doulist", "new", "新的", "--private", "--apply"]);
+    let new = w.ok(&["new", "豆列", "新的", "--private", "--apply"]);
     assert_eq!(new["id"], "50009");
     assert!(w.site.lock().unwrap().doulists[3].private);
 
     let written = w.posts().len();
     w.fails(
-        &["doulist", "add", "50003", "9", "--apply"],
+        &["add", "9", "--to", "50003", "--apply"],
         2,
         "invalid_input",
     );
-    w.fails(
-        &["doulist", "add", "50002", "777", "--apply"],
-        2,
-        "not_found",
-    );
+    w.fails(&["add", "777", "--to", "50002", "--apply"], 2, "not_found");
     w.ok(&["config", "set", "write_delete", "deny"]);
-    let (code, _) = w.run(&["doulist", "remove", "50002", "4", "--apply"]);
+    let (code, _) = w.run(&["remove", "4", "--from", "50002", "--apply"]);
     assert_ne!(code, 0);
     assert_eq!(w.posts().len(), written);
 }

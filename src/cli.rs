@@ -1,8 +1,9 @@
-//! 命令行的结构。命令是对所有记录通用的动作；只属于某一类对象的操作收在它的子命令里。
+//! 命令行的结构。命令只表示动作，对象用参数写：`--of` 是人、作品、小组或豆列，省略时是用户自己。
 
-use clap::{Args, Parser, Subcommand};
-use dou_cli::error::Result;
+use clap::{Args, Parser, Subcommand, ValueEnum};
+use dou_cli::error::{Error, Result};
 use dou_cli::model::WorkKind;
+use dou_cli::post::PostKind;
 use dou_cli::stats::Dimension;
 use std::path::PathBuf;
 
@@ -21,28 +22,10 @@ pub struct Cli {
 pub enum Command {
     /// 在豆瓣上查找作品，或查找小组帖子、日记、评论和广播
     Search(SearchArgs),
-    /// 查看一个作品的信息和你的记录、一篇文章的全文，或一个豆列的内容
+    /// 查看一个作品的信息和你的记录，或文章的全文
     Show(ShowArgs),
-    /// 查询本地记录
-    List {
-        #[command(flatten)]
-        filter: FilterArgs,
-        /// 排序：标记日期（新的在前）、评分（高的在前）、标题或出版时间（新的在前）
-        #[arg(long, value_parser = ["marked", "rating", "title", "pubdate"], default_value = "marked")]
-        sort: String,
-        /// 跳过前面多少条
-        #[arg(long, default_value_t = 0)]
-        offset: usize,
-        /// 最多返回多少条
-        #[arg(long, default_value_t = 50)]
-        limit: usize,
-        /// 返回全部
-        #[arg(long, conflicts_with_all = ["limit", "offset"])]
-        all: bool,
-        /// 附上简介、丛书、常用标签和按规则匹配的标签；先用 dou sync --details 收集
-        #[arg(long)]
-        details: bool,
-    },
+    /// 列出一个对象里的东西；什么都不写时，是你自己的记录
+    List(ListArgs),
     /// 统计本地记录：各年读过、看过多少，评分分布，常见的作者和导演等
     Stats {
         #[command(flatten)]
@@ -77,13 +60,42 @@ pub enum Command {
         #[command(flatten)]
         write: WriteArgs,
     },
-    /// 把本地记录导出成可以填写的修改清单（.xlsx 或 .csv），或备份（.json）
+    /// 新建
+    #[command(subcommand)]
+    New(NewCommand),
+    /// 把作品或文章加进自己的豆列，不发广播。已经在里面的，只更新附言
+    Add {
+        #[command(flatten)]
+        contents: ContentArgs,
+        /// 自己的豆列：链接、ID 或名字
+        #[arg(long)]
+        to: String,
+        /// 附言
+        #[arg(long)]
+        comment: Option<String>,
+        #[command(flatten)]
+        write: WriteArgs,
+    },
+    /// 从自己的豆列里移除
+    Remove {
+        #[command(flatten)]
+        contents: ContentArgs,
+        /// 自己的豆列：链接、ID 或名字
+        #[arg(long)]
+        from: String,
+        #[command(flatten)]
+        write: WriteArgs,
+    },
+    /// 导出 list 能列出的东西。记录和豆列里的作品存成可以填写的修改清单（.xlsx 或 .csv），记录还能备份成 .json；
+    /// 文章存成表格，或每篇一个 Markdown 文件
     Export {
-        /// 导出这个豆列里的作品，而不是本地记录：豆列链接或 ID，或者你的豆列的名字
-        #[arg(long, conflicts_with_all = ["status", "tag", "untagged", "query", "marked_before", "marked_after", "creator", "publisher", "rating", "min_rating", "commented", "uncommented"])]
-        r#in: Option<String>,
+        #[command(flatten)]
+        range: RangeArgs,
         #[command(flatten)]
         filter: FilterArgs,
+        /// 文章附上回复，只用于存成 Markdown
+        #[arg(long)]
+        replies: bool,
         #[command(flatten)]
         output: OutputArgs,
     },
@@ -111,9 +123,6 @@ pub enum Command {
         #[arg(long, default_value_t = 50)]
         limit: usize,
     },
-    /// 列出和修改豆列
-    #[command(subcommand)]
-    Doulist(DoulistCommand),
     /// 管理标签表，用批准过的标签归类
     #[command(subcommand)]
     Tag(TagCommand),
@@ -151,12 +160,107 @@ pub enum Command {
     },
 }
 
+/// 对象里的一种东西。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub enum What {
+    /// 标记过的作品（人）
+    #[value(name = "记录", alias = "records")]
+    Records,
+    /// 收着的作品和文章（豆列）
+    #[value(name = "条目", alias = "items")]
+    Items,
+    /// 创建的和关注的豆列（人）
+    #[value(name = "豆列", alias = "doulists")]
+    Doulists,
+    /// 用过的和批准过的标签（只限自己）
+    #[value(name = "标签", alias = "tags")]
+    Tags,
+    /// 帖子、日记、评论和广播一起（人）
+    #[value(name = "社区", alias = "community")]
+    Community,
+    /// 发过的小组帖子（只限自己）
+    #[value(name = "帖子", alias = "topics")]
+    Topics,
+    /// 日记（人）
+    #[value(name = "日记", alias = "notes")]
+    Notes,
+    /// 长篇评论（人、作品）
+    #[value(name = "评论", alias = "reviews")]
+    Reviews,
+    /// 广播，不含标记（人）
+    #[value(name = "广播", alias = "statuses")]
+    Statuses,
+    /// 喜欢过的小组帖子（只限自己）
+    #[value(name = "喜欢过", alias = "liked")]
+    Liked,
+    /// 回复过的小组帖子（只限自己）
+    #[value(name = "回复过", alias = "replied")]
+    Replied,
+}
+
+/// 收着文章的地方。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub enum Place {
+    /// 创建的和关注的全部豆列
+    #[value(name = "豆列", alias = "doulists")]
+    Doulists,
+    /// 喜欢过的小组帖子（只限自己）
+    #[value(name = "喜欢过", alias = "liked")]
+    Liked,
+    /// 回复过的小组帖子（只限自己）
+    #[value(name = "回复过", alias = "replied")]
+    Replied,
+}
+
+#[derive(Args)]
+pub struct RangeArgs {
+    /// 哪一种东西。省略时，人是记录，豆列是条目，作品是评论
+    pub what: Option<What>,
+    /// 谁的、哪个的：主页链接、作品 ID 或链接、豆列链接，或者你的豆列的名字。省略时是你自己
+    #[arg(long)]
+    pub of: Option<String>,
+}
+
+#[derive(Args)]
+pub struct ListArgs {
+    #[command(flatten)]
+    pub range: RangeArgs,
+    #[command(flatten)]
+    pub filter: FilterArgs,
+    /// 排序。记录：marked 标记日期（默认，新的在前）、rating 评分、title 标题、pubdate 出版时间；文章：time 发表时间、likes 赞数
+    #[arg(long, value_parser = ["marked", "rating", "title", "pubdate", "time", "likes"])]
+    pub sort: Option<String>,
+    /// 跳过前面多少条
+    #[arg(long, default_value_t = 0)]
+    pub offset: usize,
+    /// 最多返回多少条
+    #[arg(long, default_value_t = 50)]
+    pub limit: usize,
+    /// 返回全部
+    #[arg(long, conflicts_with_all = ["limit", "offset"])]
+    pub all: bool,
+    /// 记录附上简介、丛书、常用标签和按规则匹配的标签；先用 dou sync --details 收集
+    #[arg(long)]
+    pub details: bool,
+}
+
+impl ListArgs {
+    /// 要显示的那一页。
+    pub fn page<'a, T>(&self, items: &'a [T]) -> &'a [T] {
+        if self.all {
+            return items;
+        }
+        let start = self.offset.min(items.len());
+        let end = start.saturating_add(self.limit).min(items.len());
+        &items[start..end]
+    }
+}
+
 #[derive(Subcommand)]
-pub enum DoulistCommand {
-    /// 列出你创建和关注的豆列
-    List,
+pub enum NewCommand {
     /// 新建豆列
-    New {
+    #[command(name = "豆列", alias = "doulist")]
+    Doulist {
         name: String,
         /// 仅自己可见
         #[arg(long)]
@@ -164,29 +268,10 @@ pub enum DoulistCommand {
         #[command(flatten)]
         write: WriteArgs,
     },
-    /// 把作品或文章加进自己的豆列，不发广播。已经在里面的，只更新附言
-    Add {
-        #[command(flatten)]
-        items: DoulistItemArgs,
-        /// 附言
-        #[arg(long)]
-        comment: Option<String>,
-        #[command(flatten)]
-        write: WriteArgs,
-    },
-    /// 从自己的豆列里移除
-    Remove {
-        #[command(flatten)]
-        items: DoulistItemArgs,
-        #[command(flatten)]
-        write: WriteArgs,
-    },
 }
 
 #[derive(Args)]
-pub struct DoulistItemArgs {
-    /// 自己的豆列：链接、ID 或名字
-    pub doulist: String,
+pub struct ContentArgs {
     /// 作品 ID、ISBN 或链接，或者文章的完整链接，可以写多个
     #[arg(required = true)]
     pub targets: Vec<String>,
@@ -194,11 +279,6 @@ pub struct DoulistItemArgs {
 
 #[derive(Subcommand)]
 pub enum TagCommand {
-    /// 列出用过的标签、使用次数，以及批准过的标签
-    List {
-        #[command(flatten)]
-        kinds: KindArgs,
-    },
     /// 导出标签表，由用户勾选批准
     Export {
         /// 整理好的候选（CSV：name、group、aliases、note）；省略时直接用常用标签
@@ -241,7 +321,7 @@ pub enum ConfigCommand {
 
 #[derive(Args)]
 pub struct ShowArgs {
-    /// 作品 ID、ISBN 或豆瓣链接，或者豆列链接。文章用搜索结果里的完整链接，可以写多个；链接里有问号，要加引号
+    /// 作品 ID、ISBN 或豆瓣链接。文章用搜索结果里的完整链接，可以写多个；链接里有问号，要加引号
     #[arg(required = true)]
     pub targets: Vec<String>,
     /// 附上豆瓣返回的原始记录和标记表单，用于排查问题
@@ -250,7 +330,7 @@ pub struct ShowArgs {
     /// 读文章时附上回复
     #[arg(long)]
     pub replies: bool,
-    /// 把每篇文章（或豆列里的每篇文章）存成这个目录里的一个 Markdown 文件，不再显示全文
+    /// 把每篇文章存成这个目录里的一个 Markdown 文件，不再显示全文
     #[arg(short, long)]
     pub output: Option<PathBuf>,
     /// 覆盖已有文件
@@ -262,26 +342,20 @@ pub struct ShowArgs {
 pub struct SearchArgs {
     /// 找作品：标题、作者、译者、导演等或它们的组合，也可以是 ISBN、IMDb 编号（tt 开头）或豆瓣链接。
     /// 找文章：空格隔开的每个词都要出现，引号里的内容要原样出现
-    #[arg(required_unless_present_any = ["from", "in", "by"])]
+    #[arg(required_unless_present = "from")]
     pub query: Vec<String>,
     /// 找哪一类。作品：book、movie、tv、music、game，或 图书、影视、音乐、游戏，电影和剧集总是一起找。
     /// 文章：topic、note、review、status，或 帖子、日记、评论、广播，可以选几种；community 或 社区 是全部。
-    /// 省略时按其他参数判断：--in 不限种类，--group 找帖子，--by 找日记、评论和广播，--about 找评论，“看过”找影视，否则找图书
+    /// 省略时，写了 --of 或 --in 就找那里的全部文章，“看过”找影视，否则找图书
     #[arg(long, value_delimiter = ',')]
     pub kind: Vec<String>,
-    /// 只在这个小组里找帖子：小组链接或 ID，或者你加入的小组的名字。可重复
+    /// 只找这个对象里的文章：小组里的帖子，某人写的（“我”是自己），作品的长篇评论，或豆列里收着的。
+    /// 写链接，或者你的豆列、加入的小组的名字；作品也可以写 ID。可重复：人和小组一起写，是这个人在小组里发的
     #[arg(long, conflicts_with = "from")]
-    pub group: Vec<String>,
-    /// 只找这个人写的：对方主页的链接或 ID；“我”是自己，包括在小组里发过的帖子
+    pub of: Vec<String>,
+    /// 只在收着的文章里找，可重复；和 --of <人> 一起写，是那个人的豆列
     #[arg(long, conflicts_with = "from")]
-    pub by: Option<String>,
-    /// 只找这个作品的长篇评论：作品 ID、ISBN 或链接
-    #[arg(long, conflicts_with_all = ["from", "group", "by"])]
-    pub about: Option<String>,
-    /// 只在这些地方收着的文章里找：豆列（你创建和关注的全部豆列）、回复过、喜欢过（小组帖子），
-    /// 或一个豆列的链接、ID 或名字。可重复；不写要找的词就全部列出
-    #[arg(long, conflicts_with_all = ["from", "group", "by", "about"])]
-    pub r#in: Vec<String>,
+    pub r#in: Vec<Place>,
     /// 找文章时，标题和摘要里没有要找的词的，再读正文核对。最多读 30 篇，或用 --full=100 指定
     #[arg(long, conflicts_with = "from", num_args = 0..=1, require_equals = true, default_missing_value = "30")]
     pub full: Option<usize>,
@@ -306,7 +380,7 @@ pub struct SearchArgs {
 
 #[derive(Args)]
 pub struct OutputArgs {
-    /// 保存位置；省略时存到 plan_dir 目录，按用途和时间命名（查找文章时省略则不保存）
+    /// 保存位置；省略时存到 plan_dir 目录，按用途和时间命名（查找文章时省略则不保存）。导出文章时必须写：.xlsx、.csv 或一个目录
     #[arg(short, long)]
     pub output: Option<PathBuf>,
     /// 覆盖已有文件
@@ -314,10 +388,10 @@ pub struct OutputArgs {
     pub force: bool,
 }
 
-#[derive(Args, Default)]
+#[derive(Args, Default, Clone, PartialEq)]
 pub struct KindArgs {
     /// 只处理这些类型：book、movie、tv、music、game，或 图书、电影、剧集、影视、音乐、游戏。
-    /// 可重复或用逗号分隔，省略时为全部
+    /// 豆列里的东西还可以写 帖子、日记、评论、广播、社区。可重复或用逗号分隔，省略时为全部
     #[arg(long, value_delimiter = ',')]
     pub kind: Vec<String>,
 }
@@ -328,15 +402,34 @@ impl KindArgs {
         let kinds = self.kind.iter().map(|k| WorkKind::parse(k));
         Ok(kinds.collect::<Result<Vec<_>>>()?.concat())
     }
+
+    /// 作品和文章的类型分开，两者都为空表示不限。
+    pub fn split(kinds: &[String]) -> Result<(Vec<WorkKind>, Vec<PostKind>)> {
+        let (mut works, mut posts) = (Vec::new(), Vec::new());
+        for text in kinds {
+            match PostKind::parse(text) {
+                Some(kinds) => posts.extend(kinds),
+                None => works.extend(WorkKind::parse(text).map_err(|e| {
+                    Error::Invalid(format!(
+                        "{e}；文章用 topic、note、review、status、community，或 帖子、日记、评论、广播、社区"
+                    ))
+                })?),
+            }
+        }
+        posts.sort();
+        posts.dedup();
+        Ok((works, posts))
+    }
 }
 
-#[derive(Args)]
+#[derive(Args, Default, Clone, PartialEq)]
 pub struct FilterArgs {
     #[command(flatten)]
     pub kinds: KindArgs,
     /// wish、doing、done 适用于所有类型；想读、看过、在玩 等只包括对应的类型
     #[arg(long)]
     pub status: Option<String>,
+    /// 有这个标签的
     #[arg(long)]
     pub tag: Option<String>,
     /// 只要没有标签的
@@ -369,6 +462,17 @@ pub struct FilterArgs {
     /// 只要没写短评的
     #[arg(long)]
     pub uncommented: bool,
+}
+
+impl FilterArgs {
+    /// 除了 `--kind`，还写了别的筛选条件。
+    pub fn is_for_records(&self) -> bool {
+        let others = FilterArgs {
+            kinds: KindArgs::default(),
+            ..self.clone()
+        };
+        others != FilterArgs::default()
+    }
 }
 
 #[derive(Args)]

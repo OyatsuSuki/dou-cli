@@ -35,6 +35,7 @@ pub enum Activity {
     Liked,
 }
 
+#[derive(Debug, Clone)]
 pub struct Group {
     /// 数字 ID 或小组自己起的短名，两者在豆瓣都能用。
     pub id: String,
@@ -471,6 +472,13 @@ pub fn user_id(target: &str) -> Result<&str> {
         ));
     }
     Ok(id)
+}
+
+/// 小组链接里的 ID 或短名。
+pub fn group_id(url: &str) -> Option<&str> {
+    let id = url.split_once("douban.com/group/")?.1;
+    let id = id.split(['/', '?', '#']).next()?;
+    (!id.is_empty()).then_some(id)
 }
 
 #[cfg(test)]

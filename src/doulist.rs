@@ -17,7 +17,7 @@ pub struct Doulist {
     pub id: String,
     pub name: String,
     pub url: String,
-    /// 自己创建的；否则是关注的。
+    /// 是这个人创建的；否则是关注的。
     pub own: bool,
     pub private: bool,
     pub items: usize,
@@ -104,9 +104,8 @@ pub struct Contents {
 }
 
 impl Douban {
-    /// 自己创建的在前，然后是关注的。
-    pub fn my_doulists(&self) -> Result<Vec<Doulist>> {
-        let user = &self.session()?.user_id;
+    /// 一个人的豆列，自己创建的在前，然后是关注的。
+    pub fn doulists(&self, user: &str) -> Result<Vec<Doulist>> {
         let mut doulists = Vec::new();
         for (section, own) in [("all", true), ("collect", false)] {
             let mut start = Some(0);

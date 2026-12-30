@@ -1,15 +1,13 @@
 //! 在豆瓣上查找作品，标出已有的记录；批量查找时把结果存成修改清单。
 //! 查找文章的部分在 `posts` 里。
 
-use crate::cli::SearchArgs;
+use crate::cli::{KindArgs, SearchArgs};
 use crate::output::{Output, describe_state, list_records, new_table, work_url};
-use crate::posts::is_me;
 use crate::{App, check_overwrite};
 use dou_cli::douban::Douban;
 use dou_cli::error::{Error, Result, invalid};
 use dou_cli::model::{Record, Reference, StatusWord, Work, WorkKind, bare_title, section_label};
 use dou_cli::plan::{self, Cells, UNSURE};
-use dou_cli::post::PostKind;
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::Read;
@@ -25,10 +23,22 @@ type Records = BTreeMap<String, Record>;
 
 impl App {
     pub fn search(&self, args: SearchArgs) -> Result<Output> {
-        match wanted(&args)? {
-            Wanted::Work(kind) => self.search_works(kind, args),
-            Wanted::Posts(kinds) => self.search_posts(kinds, args),
+        let (works, posts) = KindArgs::split(&args.kind)?;
+        let has_range = !args.of.is_empty() || !args.r#in.is_empty();
+        if posts.is_empty() && !has_range {
+            return self.search_works(work_kind(&works, args.status.as_deref())?, args);
         }
+        if !works.is_empty() {
+            return invalid(if posts.is_empty() {
+                "--of 和 --in 只用于查找文章；列出豆列里的作品请用 dou list --of <豆列>"
+            } else {
+                "作品和文章要分开查找，--kind 不能混写"
+            });
+        }
+        if args.from.is_some() {
+            return invalid("批量查找只用于作品");
+        }
+        self.search_posts(&posts, args)
     }
 
     fn search_works(&self, kind: WorkKind, args: SearchArgs) -> Result<Output> {
@@ -230,62 +240,10 @@ impl Match {
     }
 }
 
-enum Wanted {
-    /// 电影和剧集在豆瓣的同一处搜索，用其中一种代表即可。
-    Work(WorkKind),
-    Posts(Vec<PostKind>),
-}
-
-/// 根据 `--kind` 判断要找什么；没有写时由其他参数推断。
-fn wanted(args: &SearchArgs) -> Result<Wanted> {
-    let status = args.status.as_deref().map(StatusWord::parse).transpose()?;
-    let (mut works, mut posts) = (Vec::new(), Vec::new());
-    for text in &args.kind {
-        match PostKind::parse(text) {
-            Some(kinds) => posts.extend(kinds),
-            None => works.push(WorkKind::parse(text).map_err(|e| {
-                Error::Invalid(format!(
-                    "{e}；文章用 topic、note、review、status、community，或 帖子、日记、评论、广播、社区"
-                ))
-            })?[0]),
-        }
-    }
-    if posts.is_empty() && works.is_empty() {
-        if !args.group.is_empty() {
-            posts = vec![PostKind::Topic];
-        } else if !args.r#in.is_empty() {
-            posts = PostKind::ALL.to_vec();
-        } else if args.by.is_some() {
-            posts = vec![PostKind::Note, PostKind::Review, PostKind::Status];
-            if args.by.as_deref().is_some_and(is_me) {
-                posts.push(PostKind::Topic);
-            }
-        } else if args.about.is_some() {
-            posts = vec![PostKind::Review];
-        }
-    }
-    if !posts.is_empty() {
-        if !works.is_empty() {
-            return invalid("作品和文章要分开查找，--kind 不能混写");
-        }
-        if args.from.is_some() {
-            return invalid("批量查找只用于作品");
-        }
-        posts.sort();
-        posts.dedup();
-        return Ok(Wanted::Posts(posts));
-    }
-
-    if !args.r#in.is_empty() {
-        return invalid(
-            "--in 只用于查找文章。豆列里的作品用 dou show <豆列链接> 查看，或 dou export --in <豆列> 导出",
-        );
-    }
-    if !args.group.is_empty() || args.by.is_some() || args.about.is_some() {
-        return invalid(
-            "--group、--by 和 --about 只用于查找文章，--kind 应为 帖子、日记、评论 或 广播",
-        );
-    }
+/// 要找哪一类作品。没有写时由状态的说法推断，例如“看过”是影视。
+/// 电影和剧集在豆瓣的同一处搜索，用其中一种代表即可。
+fn work_kind(works: &[WorkKind], status: Option<&str>) -> Result<WorkKind> {
+    let status = status.map(StatusWord::parse).transpose()?;
     let implied = status.and_then(StatusWord::section);
     let kind = works.first().copied().unwrap_or_else(|| {
         let mut all = WorkKind::ALL.into_iter();
@@ -302,7 +260,7 @@ fn wanted(args: &SearchArgs) -> Result<Wanted> {
             status.status.label(kind)
         ));
     }
-    Ok(Wanted::Work(kind))
+    Ok(kind)
 }
 
 /// 链接直接定位到一个作品，其余按文字搜索。返回结果和总数。

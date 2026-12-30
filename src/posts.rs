@@ -1,18 +1,20 @@
-//! 查找和阅读用户发表的内容：合并各入口的结果，按需核对正文，存成表格或 Markdown。
+//! 查找、列出和阅读用户发表的内容：合并各入口的结果，按需核对正文，存成表格或 Markdown。
 
-use crate::cli::{SearchArgs, ShowArgs};
-use crate::doulists::find_doulist;
+use crate::cli::{ListArgs, OutputArgs, Place, SearchArgs};
+use crate::objects::{Object, Person};
 use crate::output::{Output, new_table};
 use crate::{App, absolute, check_overwrite, extension, write_file};
-use dou_cli::community::{Activity, Batch, Group, user_id};
+use dou_cli::community::{Activity, Batch, Group};
 use dou_cli::douban::Douban;
 use dou_cli::error::{Error, Result, invalid};
-use dou_cli::post::{Article, Author, Found, Match, Post, PostKind, PostLink, Query, Sort};
+use dou_cli::model::WorkKind;
+use dou_cli::post::{Article, Found, Match, Post, PostKind, PostLink, Query, Sort};
 use dou_cli::post::{merge, rank};
 use dou_cli::store::Store;
 use dou_cli::table::write_report;
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
+use std::path::Path;
 
 const COLUMNS: [(&str, f64); 10] = [
     ("类型", 7.0),
@@ -22,10 +24,11 @@ const COLUMNS: [(&str, f64); 10] = [
     ("时间", 19.0),
     ("赞", 7.0),
     ("回复", 7.0),
-    ("相符之处", 10.0),
+    ("所在豆列", 20.0),
     ("摘录", 70.0),
     ("链接", 50.0),
 ];
+const MATCH_COLUMN: (&str, f64) = ("相符之处", 10.0);
 
 /// 指定了小组、作者或作品时，一个入口最多翻这么多页，不够时告诉用户。
 /// 在全站查找时只看前几页，不必每次说明。
@@ -62,46 +65,108 @@ impl<'a> Source<'a> {
     }
 }
 
+/// 在哪里找文章，或列出哪里的文章。
+pub enum Range {
+    /// 全豆瓣，只能查找，不能列出。
+    Everywhere,
+    /// 小组里的帖子；`by` 是只要这个人发的。
+    Groups {
+        groups: Vec<Group>,
+        by: Option<Person>,
+    },
+    /// 一个人写的。
+    Person(Person),
+    /// 作品的长篇评论。
+    Works(Vec<(WorkKind, String)>),
+    Collections(Vec<Collection>),
+}
+
+/// 收着文章的一处地方。
+pub enum Collection {
+    Topics(Activity),
+    Doulist { id: String, name: String },
+}
+
+impl Range {
+    /// 这里没有某种文章时，说明原因。
+    fn lacks(&self, kind: PostKind) -> Option<&'static str> {
+        let only = |has: PostKind, reason| (kind != has).then_some(reason);
+        match self {
+            Range::Everywhere => None,
+            Range::Groups { .. } => only(PostKind::Topic, "小组里只有帖子"),
+            Range::Works(_) => only(PostKind::Review, "作品里只有长篇评论"),
+            Range::Person(person) => match kind {
+                PostKind::Topic if !person.is_me => Some(
+                    "豆瓣不提供某个人发过的帖子，请同时写上小组，例如 --of <主页链接> --of <小组链接>",
+                ),
+                PostKind::Annotation => Some("豆瓣没有某个人的笔记列表"),
+                _ => None,
+            },
+            Range::Collections(places) => {
+                let has_doulist = places
+                    .iter()
+                    .any(|p| matches!(p, Collection::Doulist { .. }));
+                (kind != PostKind::Topic && !has_doulist).then_some("喜欢过和回复过的只有小组帖子")
+            }
+        }
+    }
+
+    /// 留下这里有的类型；`kinds` 为空表示不限。点名要的没有时告诉用户。
+    fn kinds(&self, kinds: &[PostKind], notices: &mut Vec<String>) -> Result<Vec<PostKind>> {
+        let wanted = if kinds.is_empty() {
+            &PostKind::ALL
+        } else {
+            kinds
+        };
+        let (lacking, available): (Vec<PostKind>, Vec<PostKind>) =
+            wanted.iter().partition(|k| self.lacks(**k).is_some());
+        let mut reasons = BTreeMap::new();
+        for kind in lacking {
+            if let Some(reason) = self.lacks(kind) {
+                let labels: &mut Vec<_> = reasons.entry(reason).or_default();
+                labels.push(kind.label());
+            }
+        }
+        if available.is_empty() {
+            let reasons: Vec<_> = reasons.into_keys().collect();
+            return invalid(reasons.join("；"));
+        }
+        // 没有写类型，或写的是“社区”时，只提一下容易以为已经包括的帖子。
+        let is_named = !kinds.is_empty() && kinds.len() < PostKind::ALL.len();
+        for (reason, labels) in reasons {
+            if is_named || labels.contains(&PostKind::Topic.label()) {
+                notices.push(format!("没有包括{}：{reason}", labels.join("、")));
+            }
+        }
+        Ok(available)
+    }
+
+    /// 这里的文章是一个确定的集合，而不是豆瓣搜索给出的。
+    fn is_listed(&self) -> bool {
+        !matches!(self, Range::Everywhere | Range::Groups { .. })
+    }
+}
+
 impl App {
-    pub fn search_posts(&self, kinds: Vec<PostKind>, args: SearchArgs) -> Result<Output> {
+    pub fn search_posts(&self, kinds: &[PostKind], args: SearchArgs) -> Result<Output> {
         if args.status.is_some() {
             return invalid("--status 只用于查找作品");
         }
         let words = args.query.join(" ");
-        let has_range = !args.r#in.is_empty() || args.by.is_some();
-        let query = if words.trim().is_empty() && has_range && args.group.is_empty() {
-            Query::everything()
-        } else {
-            Query::parse(&words)?
-        };
-        check_kinds(&kinds, &args)?;
+        let query = Query::parse(&words)?;
+        let mut columns = COLUMNS.to_vec();
+        columns.push(MATCH_COLUMN);
         // 查找要一会儿，不能等查完才发现存不了。
         if let Some(path) = &args.output.output {
             check_overwrite(path, args.output.force)?;
-            write_report(extension(path), &COLUMNS, &[])?;
+            write_report(extension(path), &columns, &[])?;
         }
         let douban = self.douban()?;
-        let author = match &args.by {
-            Some(target) if is_me(target) => Some(douban.user(&self.session()?.user_id)?),
-            Some(target) => Some(douban.user(user_id(target)?)?),
-            None => None,
-        };
+        let range = self.range(&douban, &args)?;
         let mut notices = Vec::new();
-        let sources = self.sources(
-            &douban,
-            &query,
-            &kinds,
-            author.as_ref(),
-            &args,
-            &mut notices,
-        )?;
-        let mut posts = read_sources(sources, &mut notices)?;
-        posts.retain(|p| kinds.contains(&p.kind));
-        if let Some(author) = &author {
-            posts.retain(|p| p.author.id == author.id);
-        }
+        let posts = self.posts_in(&douban, &range, kinds, &query.text, &mut notices)?;
 
-        let mut found = merge(posts, &query);
+        let mut found: Vec<Found> = (posts.into_iter()).map(|p| Found::new(p, &query)).collect();
         let sort = match args.sort.as_deref() {
             Some("time") => Sort::Time,
             Some("likes") => Sort::Likes,
@@ -111,8 +176,6 @@ impl App {
         if let Some(quota) = args.full {
             notices.extend(self.check_full_text(&douban, &query, &mut found, quota)?);
         }
-        // 列出某个范围的全部文章时，不沾边的不是搜索结果；搜索得到的则可能只是正文里才有。
-        let is_listing = args.about.is_some() || (has_range && args.group.is_empty());
         let unchecked = found.iter().filter(|f| f.matched == Match::Unchecked);
         let unchecked = unchecked.count();
         if unchecked > 0 {
@@ -120,7 +183,8 @@ impl App {
                 None => "加 --full 可以读正文核对",
                 Some(_) => "再加 --full 可以继续核对，已经读过的不会重读",
             };
-            notices.push(if is_listing {
+            // 一个确定的集合里，不沾边的不是搜索结果；搜索得到的则可能只是正文里才有。
+            notices.push(if range.is_listed() {
                 format!(
                     "另有 {unchecked} 篇没有列出：标题和摘要里没有要找的词，正文还没有核对。{hint}"
                 )
@@ -130,7 +194,7 @@ impl App {
                 )
             });
         }
-        if is_listing {
+        if range.is_listed() {
             found.retain(|f| f.matched != Match::Unchecked);
         }
         rank(&mut found, sort);
@@ -141,14 +205,12 @@ impl App {
         }
         let mut data = json!({"query": words, "total": found.len(), "by_match": by_match});
         if args.output.output.is_some() {
-            let mut columns = COLUMNS.to_vec();
-            let mut rows: Vec<_> = found.iter().map(cells).collect();
-            if found.iter().any(|f| !f.post.doulists.is_empty()) {
-                columns.push(("所在豆列", 30.0));
-                for (row, f) in rows.iter_mut().zip(&found) {
-                    row.push(f.post.doulists.join("、"));
-                }
-            }
+            let rows = found.iter().map(|f| {
+                let mut row = cells(&f.post, &f.passage);
+                row.push(f.matched.label().into());
+                row
+            });
+            let rows: Vec<_> = rows.collect();
             let file = self.save(args.output, "", |extension| {
                 write_report(extension, &columns, &rows)
             })?;
@@ -162,26 +224,13 @@ impl App {
             "作者",
             "时间",
             "赞/回复",
-            "相符",
             "链接",
+            "相符",
         ]);
         for f in &page {
-            let post = &f.post;
-            let mut place = String::new();
-            for name in [&post.about, &post.doulists.join("、")] {
-                if !name.is_empty() {
-                    place += &format!("\n{name}");
-                }
-            }
-            table.add_row([
-                post.kind.label().into(),
-                format!("{}\n{}", post.heading(), f.passage),
-                format!("{}{place}", post.author.name),
-                post.created_at.get(..10).unwrap_or_default().into(),
-                format!("{}/{}", post.likes, post.replies),
-                f.matched.label().into(),
-                post.url.clone(),
-            ]);
+            let mut row = table_row(&f.post, &f.passage);
+            row.push(f.matched.label().into());
+            table.add_row(row);
         }
         data["posts"] = json!(page);
         let mut out: Output = data.into();
@@ -190,106 +239,125 @@ impl App {
         Ok(out)
     }
 
-    /// 要读哪些入口。
-    fn sources<'a>(
-        &self,
-        douban: &'a Douban,
-        query: &'a Query,
-        kinds: &[PostKind],
-        author: Option<&'a Author>,
-        args: &SearchArgs,
-        notices: &mut Vec<String>,
-    ) -> Result<Vec<Source<'a>>> {
-        let words = query.text.as_str();
-        let wants = |kind| kinds.contains(&kind);
-        if let Some(work) = &args.about {
-            let (kind, id) = self.resolve(std::slice::from_ref(work))?.remove(0);
-            let read = move |page| douban.work_reviews(kind, &id, page);
-            return Ok(vec![Source::new("作品的评论", THOROUGH, read)]);
+    pub fn list_posts(&self, range: &Range, kinds: &[PostKind], args: &ListArgs) -> Result<Output> {
+        let mut notices = Vec::new();
+        let mut posts = self.posts_in(&self.douban()?, range, kinds, "", &mut notices)?;
+        match args.sort.as_deref() {
+            None => {}
+            Some("time") => posts.sort_by(|a, b| b.created_at.cmp(&a.created_at)),
+            Some("likes") => posts.sort_by_key(|p| std::cmp::Reverse(p.likes)),
+            Some(_) => return invalid("文章的 --sort 应为 time 或 likes"),
         }
-        if !args.group.is_empty() {
-            let groups = find_groups(douban, &args.group)?;
-            let sources = groups
-                .into_iter()
-                .map(|g| Source::group(douban, g, words, THOROUGH));
-            return Ok(sources.collect());
-        }
-        let mut sources = Vec::new();
-        if !args.r#in.is_empty() {
-            return self.collections(douban, &args.r#in);
-        }
-        if let Some(author) = author {
-            if wants(PostKind::Note) {
-                let read = |page| douban.user_notes(&author.id, page);
-                sources.push(Source::new("日记列表", usize::MAX, read));
-            }
-            if wants(PostKind::Review) {
-                let read = |page| douban.user_reviews(&author.id, page);
-                sources.push(Source::new("评论列表", usize::MAX, read));
-            }
-            if wants(PostKind::Status) {
-                let read = |page| douban.user_statuses(author, page);
-                sources.push(Source::new("广播列表", THOROUGH, read));
-            }
-            if wants(PostKind::Topic) && args.by.as_deref().is_some_and(is_me) {
-                sources.push(my_topics(douban, "发过的帖子", Activity::Posted));
-            } else if wants(PostKind::Topic) {
-                notices.push(
-                    "没有包括帖子：豆瓣不提供某个人发过的帖子，只能用 --group 指定小组来找".into(),
-                );
-            }
-            return Ok(sources);
-        }
-        let mixed = |page| douban.search_mixed(words, page);
-        sources.push(Source::new("综合搜索", 3, mixed));
-        if wants(PostKind::Note) {
-            let read = |page| douban.search_notes(words, page);
-            sources.push(Source::new("日记搜索", 3, read));
-        }
-        if wants(PostKind::Topic) {
-            let read = |page| douban.search_all_groups(words, page);
-            sources.push(Source::new("全站小组搜索", 1, read));
-            match douban.joined_groups() {
-                Ok(groups) => {
-                    let groups = groups.into_iter();
-                    sources.extend(groups.map(|g| Source::group(douban, g, words, 1)));
-                }
-                Err(e) => notices.push(format!("没能搜索你加入的小组：{e}")),
-            }
-        }
-        Ok(sources)
+        let page = args.page(&posts);
+        let mut out: Output =
+            json!({"total": posts.len(), "returned": page.len(), "posts": page}).into();
+        let mut table = new_table(&["类型", "标题和摘录", "作者", "时间", "赞/回复", "链接"]);
+        table.add_rows(page.iter().map(|p| table_row(p, &p.excerpt)));
+        out.table = Some(table);
+        out.notices = notices;
+        Ok(out)
     }
 
-    /// `--in` 指定的范围。
-    fn collections<'a>(&self, douban: &'a Douban, targets: &[String]) -> Result<Vec<Source<'a>>> {
-        let mut sources = Vec::new();
+    /// 存成表格，或在一个目录里每篇存成一个 Markdown 文件。
+    pub fn export_posts(
+        &self,
+        posts: &[Post],
+        replies: bool,
+        output: OutputArgs,
+    ) -> Result<Output> {
+        let Some(path) = output.output.clone() else {
+            return invalid(
+                "请用 -o 指定保存位置：.xlsx 或 .csv 是表格，目录则每篇存成一个 Markdown 文件",
+            );
+        };
+        if posts.is_empty() {
+            return invalid("没有可以导出的文章");
+        }
+        if extension(&path).is_empty() {
+            let urls: Vec<_> = posts.iter().map(|p| p.url.clone()).collect();
+            return self.read_posts(&urls, replies, Some(&path), output.force);
+        }
+        if replies {
+            return invalid("表格里放不下回复；要保存回复，-o 请写一个目录");
+        }
+        let rows: Vec<_> = posts.iter().map(|p| cells(p, &p.excerpt)).collect();
+        let file = self.save(output, "", |extension| {
+            write_report(extension, &COLUMNS, &rows)
+        })?;
+        Ok(json!({"file": file, "posts": posts.len()}).into())
+    }
+
+    /// `--of` 和 `--in` 合起来的范围。同一种对象写几个是“其中任何一个”，人和小组一起写是“两者都要”。
+    fn range(&self, douban: &Douban, args: &SearchArgs) -> Result<Range> {
+        let (mut people, mut works, mut groups) = (Vec::new(), Vec::new(), Vec::new());
         let mut doulists = Vec::new();
-        for target in targets {
-            match target.trim() {
-                "回复过" => {
-                    sources.push(my_topics(douban, "回复过的帖子", Activity::Replied));
-                }
-                "喜欢过" => {
-                    sources.push(my_topics(douban, "喜欢过的帖子", Activity::Liked));
-                }
-                "豆列" => {
-                    let all = douban.my_doulists()?.into_iter();
-                    doulists.extend(all.map(|d| (d.id, d.name)));
-                }
-                target => doulists.push(find_doulist(douban, target)?),
+        for target in &args.of {
+            match self.object(douban, target)? {
+                Object::Person(person) => people.push(person),
+                Object::Work(kind, id) => works.push((kind, id)),
+                Object::Group(group) => groups.push(group),
+                Object::Doulist { id, name } => doulists.push(Collection::Doulist { id, name }),
             }
         }
-        doulists.sort();
-        doulists.dedup_by(|a, b| a.0 == b.0);
-        for (id, name) in doulists {
-            sources.push(Source {
-                of: format!("“{name}”"),
-                ..Source::new("豆列", usize::MAX, move |page| {
-                    douban.doulist_posts(&id, page)
-                })
-            });
+        if people.len() > 1 {
+            return invalid("一次只能找一个人写的");
         }
-        Ok(sources)
+        let person = people.pop();
+        let is_empty = [works.is_empty(), groups.is_empty(), doulists.is_empty()];
+        match is_empty {
+            [true, true, true] if !args.r#in.is_empty() => {
+                self.places(douban, &args.r#in, person.map_or_else(|| self.me(), Ok)?)
+            }
+            _ if !args.r#in.is_empty() => invalid("--in 只能和 --of <人> 一起写"),
+            [true, true, true] => Ok(person.map_or(Range::Everywhere, Range::Person)),
+            [true, false, true] => Ok(Range::Groups { groups, by: person }),
+            [false, true, true] if person.is_none() => Ok(Range::Works(works)),
+            [true, true, false] if person.is_none() => Ok(Range::Collections(doulists)),
+            _ => invalid("--of 可以写几个同类的对象，或者一个人加上小组，其他对象不能一起写"),
+        }
+    }
+
+    /// 一个人收着文章的地方。
+    fn places(&self, douban: &Douban, places: &[Place], person: Person) -> Result<Range> {
+        let mut collections = Vec::new();
+        for place in places {
+            let activity = match place {
+                Place::Liked => Activity::Liked,
+                Place::Replied => Activity::Replied,
+                Place::Doulists => {
+                    let doulists = douban.doulists(&person.author.id)?.into_iter();
+                    collections.extend(doulists.map(|d| Collection::Doulist {
+                        id: d.id,
+                        name: d.name,
+                    }));
+                    continue;
+                }
+            };
+            if !person.is_me {
+                return invalid("喜欢过和回复过的帖子，豆瓣只让本人看");
+            }
+            collections.push(Collection::Topics(activity));
+        }
+        Ok(Range::Collections(collections))
+    }
+
+    /// 读出一个范围里的文章，去掉重复的。`words` 是交给豆瓣搜索的文字，列出时为空。
+    pub fn posts_in(
+        &self,
+        douban: &Douban,
+        range: &Range,
+        kinds: &[PostKind],
+        words: &str,
+        notices: &mut Vec<String>,
+    ) -> Result<Vec<Post>> {
+        let kinds = range.kinds(kinds, notices)?;
+        let sources = sources(douban, range, &kinds, words, notices);
+        let mut posts = read_sources(sources, notices)?;
+        posts.retain(|p| kinds.contains(&p.kind));
+        if let Range::Person(by) | Range::Groups { by: Some(by), .. } = range {
+            posts.retain(|p| p.author.id == by.author.id);
+        }
+        Ok(merge(posts))
     }
 
     /// 对标题和摘要里没有要找的词的，读正文核对；不相符的去掉。返回要告诉用户的情况。
@@ -340,16 +408,25 @@ impl App {
         Ok(notices)
     }
 
-    pub fn show_posts(&self, links: Vec<PostLink>, args: ShowArgs) -> Result<Output> {
-        if args.raw {
-            return invalid("--raw 只用于作品");
-        }
+    /// 读全文。`dir` 是保存的目录，省略时直接显示。
+    pub fn read_posts(
+        &self,
+        urls: &[String],
+        replies: bool,
+        dir: Option<&Path>,
+        force: bool,
+    ) -> Result<Output> {
+        let links = urls.iter().map(|url| {
+            let not_a_post = || Error::Invalid(format!("“{url}”不是文章的链接"));
+            PostLink::parse(url).ok_or_else(not_a_post)
+        });
+        let links: Vec<PostLink> = links.collect::<Result<_>>()?;
         let (douban, store) = (self.douban()?, self.store()?);
         let mut out: Output = Value::Null.into();
         let mut texts = Vec::new();
         let (mut posts, mut failed) = (Vec::new(), Vec::new());
         let mut stop: Option<Error> = None;
-        for (at, (link, url)) in (1..).zip(links.iter().zip(&args.targets)) {
+        for (at, (link, url)) in (1..).zip(links.iter().zip(urls)) {
             if let Some(error) = &stop {
                 failed.push(json!({"url": url, "error": error.to_string()}));
                 continue;
@@ -358,7 +435,7 @@ impl App {
                 let mut article = douban.article(link)?;
                 store.save_article(&article)?;
                 let mut is_complete = true;
-                if args.replies {
+                if replies {
                     let (comments, all) = douban.comments(link)?;
                     article.comments = Some(comments);
                     is_complete = all;
@@ -385,10 +462,10 @@ impl App {
             }
             let markdown = article.to_markdown();
             let mut value = json!(article);
-            if let Some(dir) = &args.output {
+            if let Some(dir) = dir {
                 std::fs::create_dir_all(dir)?;
                 let path = absolute(&dir.join(article.file_name()));
-                write_file(&path, markdown.as_bytes(), args.force)?;
+                write_file(&path, markdown.as_bytes(), force)?;
                 // 全文已经在文件里，不重复输出。
                 value = json!({"title": title, "url": article.post.url, "file": path});
                 texts.push(format!("已保存 {}", path.display()));
@@ -402,42 +479,87 @@ impl App {
             out.notices.push(format!("有 {} 篇没有读到", failed.len()));
         }
         out.data = json!({"posts": posts, "failed": failed});
-        let separator = if args.output.is_some() {
-            "\n"
-        } else {
-            "\n\n---\n\n"
-        };
+        let separator = if dir.is_some() { "\n" } else { "\n\n---\n\n" };
         out.text = Some(texts.join(separator));
         Ok(out)
     }
 }
 
-pub fn is_me(target: &str) -> bool {
-    matches!(target.trim(), "我" | "me")
+/// 要读哪些入口。
+fn sources<'a>(
+    douban: &'a Douban,
+    range: &'a Range,
+    kinds: &[PostKind],
+    words: &'a str,
+    notices: &mut Vec<String>,
+) -> Vec<Source<'a>> {
+    let wants = |kind| kinds.contains(&kind);
+    let mut sources = Vec::new();
+    match range {
+        Range::Works(works) => sources.extend(works.iter().map(|(kind, id)| {
+            let read = |page| douban.work_reviews(*kind, id, page);
+            Source::new("作品的评论", THOROUGH, read)
+        })),
+        Range::Groups { groups, .. } => {
+            let groups = groups.iter().cloned();
+            sources.extend(groups.map(|g| Source::group(douban, g, words, THOROUGH)));
+        }
+        Range::Collections(places) => sources.extend(places.iter().map(|place| match place {
+            Collection::Topics(activity) => my_topics(douban, *activity),
+            Collection::Doulist { id, name } => Source {
+                of: format!("“{name}”"),
+                ..Source::new("豆列", usize::MAX, |page| douban.doulist_posts(id, page))
+            },
+        })),
+        Range::Person(Person { author, .. }) => {
+            if wants(PostKind::Note) {
+                let read = |page| douban.user_notes(&author.id, page);
+                sources.push(Source::new("日记列表", usize::MAX, read));
+            }
+            if wants(PostKind::Review) {
+                let read = |page| douban.user_reviews(&author.id, page);
+                sources.push(Source::new("评论列表", usize::MAX, read));
+            }
+            if wants(PostKind::Status) {
+                let read = |page| douban.user_statuses(author, page);
+                sources.push(Source::new("广播列表", THOROUGH, read));
+            }
+            if wants(PostKind::Topic) {
+                sources.push(my_topics(douban, Activity::Posted));
+            }
+        }
+        Range::Everywhere => {
+            let mixed = |page| douban.search_mixed(words, page);
+            sources.push(Source::new("综合搜索", 3, mixed));
+            if wants(PostKind::Note) {
+                let read = |page| douban.search_notes(words, page);
+                sources.push(Source::new("日记搜索", 3, read));
+            }
+            if wants(PostKind::Topic) {
+                let read = |page| douban.search_all_groups(words, page);
+                sources.push(Source::new("全站小组搜索", 1, read));
+                match douban.joined_groups() {
+                    Ok(groups) => {
+                        let groups = groups.into_iter();
+                        sources.extend(groups.map(|g| Source::group(douban, g, words, 1)));
+                    }
+                    Err(e) => notices.push(format!("没能搜索你加入的小组：{e}")),
+                }
+            }
+        }
+    }
+    sources
 }
 
-fn my_topics<'a>(douban: &'a Douban, name: &'static str, activity: Activity) -> Source<'a> {
+fn my_topics(douban: &Douban, activity: Activity) -> Source<'_> {
+    let name = match activity {
+        Activity::Posted => "发过的帖子",
+        Activity::Replied => "回复过的帖子",
+        Activity::Liked => "喜欢过的帖子",
+    };
     Source::new(name, usize::MAX, move |page| {
         douban.my_topics(activity, page)
     })
-}
-
-/// 指定了范围时，要找的类型必须是那里有的。
-fn check_kinds(kinds: &[PostKind], args: &SearchArgs) -> Result<()> {
-    let only = |kind| kinds == [kind];
-    if !args.group.is_empty() && !only(PostKind::Topic) {
-        return invalid("小组里只有帖子，--kind 应为 帖子，或者省略");
-    }
-    if args.about.is_some() && !only(PostKind::Review) {
-        return invalid("--about 只能找作品的长篇评论，--kind 应为 评论，或者省略");
-    }
-    let is_someone_else = args.by.as_deref().is_some_and(|by| !is_me(by));
-    if is_someone_else && args.group.is_empty() && only(PostKind::Topic) {
-        return invalid(
-            "豆瓣不提供某个人发过的帖子，请同时用 --group 指定小组，例如 --by 主页链接 --group 小组链接",
-        );
-    }
-    Ok(())
 }
 
 /// 逐个读入口。个别入口失败时保留其他入口的结果，全部失败才算出错。
@@ -497,46 +619,6 @@ pub fn named<'a, T>(items: &'a [T], name: impl Fn(&T) -> &str, target: &str) -> 
     partial.collect()
 }
 
-fn find_groups(douban: &Douban, targets: &[String]) -> Result<Vec<Group>> {
-    let mut joined: Option<Vec<Group>> = None;
-    let mut groups = Vec::new();
-    for target in targets {
-        let target = target.trim();
-        let id = match target.split_once("/group/") {
-            Some((_, path)) => path.split(['/', '?']).next().unwrap_or_default(),
-            None => target,
-        };
-        let is_id = |c: char| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.');
-        if !id.is_empty() && id.chars().all(is_id) {
-            groups.push(Group {
-                id: id.into(),
-                name: id.into(),
-            });
-            continue;
-        }
-        let joined = match &joined {
-            Some(joined) => joined,
-            None => joined.insert(douban.joined_groups()?),
-        };
-        match &named(joined, |g| &g.name, target)[..] {
-            [group] => groups.push(Group {
-                id: group.id.clone(),
-                name: group.name.clone(),
-            }),
-            [] => {
-                return invalid(format!(
-                    "你加入的小组里没有“{target}”。没有加入的小组请写链接或 ID"
-                ));
-            }
-            several => {
-                let names: Vec<_> = several.iter().map(|g| g.name.as_str()).collect();
-                return invalid(format!("“{target}”对应几个小组：{}", names.join("、")));
-            }
-        }
-    }
-    Ok(groups)
-}
-
 fn read_article(douban: &Douban, store: &Store, post: &Post) -> Result<Article> {
     let link = PostLink::parse(&post.url)
         .ok_or_else(|| Error::Parse(format!("无法识别链接 {}", post.url)))?;
@@ -545,8 +627,26 @@ fn read_article(douban: &Douban, store: &Store, post: &Post) -> Result<Article> 
     Ok(article)
 }
 
-fn cells(f: &Found) -> Vec<String> {
-    let post = &f.post;
+/// 摘录在查找时是命中的那一段，列出时是开头。
+fn table_row(post: &Post, passage: &str) -> Vec<String> {
+    let mut author = post.author.name.clone();
+    for name in [&post.about, &post.doulists.join("、")] {
+        if !name.is_empty() {
+            author += &format!("\n{name}");
+        }
+    }
+    vec![
+        post.kind.label().into(),
+        format!("{}\n{passage}", post.heading()),
+        author,
+        post.created_at.get(..10).unwrap_or_default().into(),
+        format!("{}/{}", post.likes, post.replies),
+        post.url.clone(),
+    ]
+}
+
+/// 与 `COLUMNS` 对应的一行。
+fn cells(post: &Post, passage: &str) -> Vec<String> {
     vec![
         post.kind.label().into(),
         post.heading(),
@@ -555,8 +655,8 @@ fn cells(f: &Found) -> Vec<String> {
         post.created_at.clone(),
         post.likes.to_string(),
         post.replies.to_string(),
-        f.matched.label().into(),
-        f.passage.clone(),
+        post.doulists.join("、"),
+        passage.into(),
         post.url.clone(),
     ]
 }
